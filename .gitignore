@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+build/
+.next/
+out/
+*.tsbuildinfo
+
+# Environment & local data
+.env
+.env.local
+.env.*.local
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Logs & coverage
+logs/
+*.log
+coverage/
+
+# OS / IDE
+.DS_Store
+Thumbs.db

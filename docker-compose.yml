@@ -1,0 +1,61 @@
+services:
+  sandbox-builder:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.sandbox
+    image: ${SANDBOX_IMAGE:-codepilot-sandbox:latest}
+    command: ["echo", "CodePilot sandbox image is ready"]
+    restart: "no"
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    expose:
+      - "6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  backend:
+    build:
+      context: .
+      dockerfile: packages/backend/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./data:/app/data
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      PORT: 8000
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      SANDBOX_IMAGE: ${SANDBOX_IMAGE:-codepilot-sandbox:latest}
+      SANDBOX_RUNTIME: ${SANDBOX_RUNTIME:-runc}
+      DOCKER_HOST: ${DOCKER_HOST:-}
+      REDIS_URL: redis://redis:6379
+      SQLITE_PATH: /app/data/codepilot.db
+    depends_on:
+      sandbox-builder:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: .
+      dockerfile: packages/frontend/Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+    depends_on:
+      - backend
