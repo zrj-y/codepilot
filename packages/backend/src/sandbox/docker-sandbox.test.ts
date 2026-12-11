@@ -229,4 +229,55 @@ describe('HardenedDockerSandbox', () => {
     expect(sandbox.isDestroyed).toBe(true);
     expect(onIdleDestroy).toHaveBeenCalledWith('ctr_idle');
   });
+
+  it('exports and restores /workspace tar snapshots and enforces maxBytes limit', async () => {
+    const getArchive = vi.fn().mockImplementation(async ({ path: reqPath }: { path: string }) => {
+      expect(reqPath).toBe('/workspace');
+      const s = new PassThrough();
+      queueMicrotask(() => {
+        s.write(Buffer.from('tar-chunk-1-'));
+        s.write(Buffer.from('tar-chunk-2'));
+        s.end();
+      });
+      return s;
+    });
+    const putArchive = vi.fn().mockImplementation(async (stream: Readable, opts: { path: string }) => {
+      expect(opts.path).toBe('/');
+      const chunks: Buffer[] = [];
+      for await (const c of stream) {
+        chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      }
+      expect(Buffer.concat(chunks).toString('utf8')).toBe('tar-chunk-1-tar-chunk-2');
+    });
+
+    const mockContainer = {
+      id: 'ctr_snap',
+      start: vi.fn().mockResolvedValue(undefined),
+      getArchive,
+      putArchive,
+      stop: vi.fn().mockResolvedValue(undefined),
+      remove: vi.fn().mockResolvedValue(undefined),
+    };
+    const mockDocker = {
+      createContainer: vi.fn().mockResolvedValue(mockContainer),
+    } as unknown as Docker;
+
+    const sandbox = new HardenedDockerSandbox({
+      sessionId: 'sess_snap',
+      runtime: 'runc',
+      docker: mockDocker,
+      idleTimeoutMs: 0,
+    });
+    await sandbox.start();
+
+    const snapshot = await sandbox.exportWorkspaceSnapshot(1024);
+    expect(snapshot.toString('utf8')).toBe('tar-chunk-1-tar-chunk-2');
+
+    await sandbox.restoreWorkspaceSnapshot(snapshot);
+    expect(putArchive).toHaveBeenCalledTimes(1);
+
+    await expect(sandbox.exportWorkspaceSnapshot(10)).rejects.toThrow(
+      /exceeds maximum allowed size/
+    );
+  });
 });

@@ -4,13 +4,6 @@ FROM node:22-bookworm-slim AS builder
 
 WORKDIR /app
 
-# Native build toolchain for better-sqlite3
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3 \
-    make \
-    g++ \
-    && rm -rf /var/lib/apt/lists/*
-
 RUN corepack enable
 
 COPY package.json pnpm-workspace.yaml tsconfig.base.json ./
@@ -30,7 +23,7 @@ WORKDIR /app
 ENV NODE_ENV=production \
     PORT=8000
 
-RUN corepack enable && mkdir -p /app/data
+RUN corepack enable
 
 COPY --from=builder /app/package.json /app/pnpm-workspace.yaml ./
 COPY --from=builder /app/node_modules ./node_modules

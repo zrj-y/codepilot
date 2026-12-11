@@ -7,8 +7,6 @@ import {
   type ToolCallEventResult,
 } from '@earendil-works/pi-coding-agent';
 
-export const DEFAULT_APPROVAL_TIMEOUT_MS = 10 * 60 * 1000;
-
 export type RiskLevel = 'HIGH';
 export type ApprovalDecision = 'APPROVE' | 'REJECT';
 
@@ -20,14 +18,10 @@ export interface ApprovalRequiredEvent {
   reason: string;
 }
 
-export interface ApprovalResolution {
-  approvalId: string;
-  decision: ApprovalDecision;
-  reason?: string;
-}
-
-export interface PendingApproval extends ApprovalRequiredEvent {
-  createdAt: number;
+export interface PendingApprovalPayload extends ApprovalRequiredEvent {
+  toolCallId: string;
+  toolArgs: Record<string, unknown>;
+  ruleId: string;
 }
 
 export interface RiskAssessment {
@@ -44,12 +38,7 @@ export interface SecurityRule {
 }
 
 export interface SecurityExtensionOptions {
-  approvalGate?: ApprovalGate;
-  approvalTimeoutMs?: number;
-  onApprovalRequired?: (event: ApprovalRequiredEvent) => void;
-  onApprovalResolved?: (
-    resolution: ApprovalResolution & { toolName: string; ruleId: string }
-  ) => void;
+  onHighRiskIntercept?: (pending: PendingApprovalPayload) => void | Promise<void>;
   customRules?: SecurityRule[];
 }
 
@@ -188,105 +177,15 @@ export function assessToolCallRisk(
   return null;
 }
 
-interface PendingEntry {
-  entry: PendingApproval;
-  resolve: (resolution: ApprovalResolution) => void;
-  timer: NodeJS.Timeout | null;
-}
-
 /**
- * Coordinates suspended tool execution Promises awaiting human APPROVE / REJECT decisions.
+ * Creates a stateless Pi security extension:
+ * Instead of suspending on an in-memory Promise, high-risk tool calls are persisted
+ * via onHighRiskIntercept and immediately terminate the current agent turn (`terminate: true`)
+ * so any backend replica can resume the session deterministically after human approval.
  */
-export class ApprovalGate {
-  private readonly pending = new Map<string, PendingEntry>();
-
-  public requestApproval(
-    request: Omit<ApprovalRequiredEvent, 'approvalId'> & { approvalId?: string },
-    options: { timeoutMs?: number } = {}
-  ): {
-    approvalId: string;
-    event: ApprovalRequiredEvent;
-    promise: Promise<ApprovalResolution>;
-  } {
-    const approvalId =
-      request.approvalId ?? `appr_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
-    const event: ApprovalRequiredEvent = {
-      approvalId,
-      toolName: request.toolName,
-      commandOrArgs: request.commandOrArgs,
-      riskLevel: request.riskLevel,
-      reason: request.reason,
-    };
-
-    const timeoutMs = options.timeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS;
-    let resolveFn!: (resolution: ApprovalResolution) => void;
-    const promise = new Promise<ApprovalResolution>((resolve) => {
-      resolveFn = resolve;
-    });
-
-    let timer: NodeJS.Timeout | null = null;
-    if (timeoutMs > 0) {
-      timer = setTimeout(() => {
-        this.resolveApproval(approvalId, 'REJECT', `Approval timed out after ${timeoutMs}ms`);
-      }, timeoutMs);
-      timer.unref?.();
-    }
-
-    this.pending.set(approvalId, {
-      entry: { ...event, createdAt: Date.now() },
-      resolve: resolveFn,
-      timer,
-    });
-
-    return { approvalId, event, promise };
-  }
-
-  public resolveApproval(
-    approvalId: string,
-    decision: ApprovalDecision,
-    reason?: string
-  ): boolean {
-    const item = this.pending.get(approvalId);
-    if (!item) {
-      return false;
-    }
-
-    if (item.timer) {
-      clearTimeout(item.timer);
-    }
-    this.pending.delete(approvalId);
-    item.resolve({ approvalId, decision, reason });
-    return true;
-  }
-
-  public hasPending(approvalId: string): boolean {
-    return this.pending.has(approvalId);
-  }
-
-  public getPending(): PendingApproval[] {
-    return Array.from(this.pending.values(), (item) => item.entry);
-  }
-
-  public rejectAll(reason = 'Session closed while awaiting approval'): number {
-    const ids = Array.from(this.pending.keys());
-    let count = 0;
-    for (const id of ids) {
-      if (this.resolveApproval(id, 'REJECT', reason)) {
-        count += 1;
-      }
-    }
-    return count;
-  }
-}
-
-/**
- * Creates a Pi extension that intercepts high-risk tool calls before execution,
- * emits approval_required events, and suspends execution until human resolution.
- */
-export function createSecurityExtension(options: SecurityExtensionOptions = {}) {
-  const approvalGate = options.approvalGate ?? new ApprovalGate();
-  const approvalTimeoutMs = options.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS;
-
+export function createSecurityExtension(options: SecurityExtensionOptions = {}): {
+  extension: ExtensionFactory;
+} {
   const extension: ExtensionFactory = (pi: ExtensionAPI) => {
     pi.on('tool_call', async (event: ToolCallEvent): Promise<ToolCallEventResult | undefined> => {
       const assessment = assessToolCallRisk(event, options.customRules);
@@ -294,40 +193,32 @@ export function createSecurityExtension(options: SecurityExtensionOptions = {}) 
         return undefined;
       }
 
-      const { event: approvalEvent, promise } = approvalGate.requestApproval(
-        {
-          toolName: event.toolName,
-          commandOrArgs: assessment.commandOrArgs,
-          riskLevel: assessment.riskLevel,
-          reason: assessment.reason,
-        },
-        { timeoutMs: approvalTimeoutMs }
-      );
+      const approvalId = `appr_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      const toolArgs =
+        event.input && typeof event.input === 'object'
+          ? ({ ...event.input } as Record<string, unknown>)
+          : {};
 
-      options.onApprovalRequired?.(approvalEvent);
-
-      const resolution = await promise;
-      options.onApprovalResolved?.({
-        ...resolution,
+      const pending: PendingApprovalPayload = {
+        approvalId,
+        toolCallId: event.toolCallId,
         toolName: event.toolName,
+        toolArgs,
+        commandOrArgs: assessment.commandOrArgs,
+        riskLevel: assessment.riskLevel,
+        reason: assessment.reason,
         ruleId: assessment.ruleId,
-      });
+      };
 
-      if (resolution.decision === 'APPROVE') {
-        return undefined;
-      }
+      await options.onHighRiskIntercept?.(pending);
 
       return {
         block: true,
-        reason: resolution.reason
-          ? `Action rejected by reviewer: ${resolution.reason}`
-          : `Action rejected by reviewer: ${assessment.reason}`,
+        terminate: true,
+        reason: `WAITING_APPROVAL:${approvalId}:${assessment.reason}`,
       };
     });
   };
 
-  return {
-    extension,
-    approvalGate,
-  };
+  return { extension };
 }

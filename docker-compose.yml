@@ -7,6 +7,23 @@ services:
     command: ["echo", "CodePilot sandbox image is ready"]
     restart: "no"
 
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    expose:
+      - "5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-codepilot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-codepilot}
+      POSTGRES_DB: ${POSTGRES_DB:-codepilot}
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-codepilot} -d ${POSTGRES_DB:-codepilot}"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
   redis:
     image: redis:7-alpine
     restart: unless-stopped
@@ -27,7 +44,6 @@ services:
       - "8000:8000"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-      - ./data:/app/data
     environment:
       NODE_ENV: ${NODE_ENV:-development}
       PORT: 8000
@@ -38,11 +54,13 @@ services:
       SANDBOX_IMAGE: ${SANDBOX_IMAGE:-codepilot-sandbox:latest}
       SANDBOX_RUNTIME: ${SANDBOX_RUNTIME:-runc}
       DOCKER_HOST: ${DOCKER_HOST:-}
+      DATABASE_URL: postgres://${POSTGRES_USER:-codepilot}:${POSTGRES_PASSWORD:-codepilot}@postgres:5432/${POSTGRES_DB:-codepilot}
       REDIS_URL: redis://redis:6379
-      SQLITE_PATH: /app/data/codepilot.db
     depends_on:
       sandbox-builder:
         condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
       redis:
         condition: service_healthy
 

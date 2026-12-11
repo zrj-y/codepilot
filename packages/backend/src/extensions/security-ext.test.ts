@@ -1,14 +1,13 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import type {
   ExtensionAPI,
   ToolCallEvent,
   ToolCallEventResult,
 } from '@earendil-works/pi-coding-agent';
 import {
-  ApprovalGate,
   assessToolCallRisk,
   createSecurityExtension,
-  type ApprovalRequiredEvent,
+  type PendingApprovalPayload,
 } from './security-ext.js';
 
 function makeBashEvent(command: string, toolCallId = 'tc_bash'): ToolCallEvent {
@@ -38,10 +37,14 @@ function makeEditEvent(path: string): ToolCallEvent {
   };
 }
 
-function makeCustomEvent(toolName: string, input: Record<string, unknown>): ToolCallEvent {
+function makeCustomEvent(
+  toolName: string,
+  input: Record<string, unknown>,
+  toolCallId = `tc_${toolName}`
+): ToolCallEvent {
   return {
     type: 'tool_call',
-    toolCallId: `tc_${toolName}`,
+    toolCallId,
     toolName,
     input,
   };
@@ -84,8 +87,9 @@ describe('assessToolCallRisk', () => {
       'bash_git_push'
     );
     expect(
-      assessToolCallRisk(makeBashEvent('git add . && git commit -m "fix" && git -C /workspace push --force'))
-        ?.ruleId
+      assessToolCallRisk(
+        makeBashEvent('git add . && git commit -m "fix" && git -C /workspace push --force')
+      )?.ruleId
     ).toBe('bash_git_push');
   });
 
@@ -128,11 +132,7 @@ describe('assessToolCallRisk', () => {
   });
 });
 
-describe('createSecurityExtension & ApprovalGate', () => {
-  afterEach(() => {
-    vi.useRealTimers();
-  });
-
+describe('createSecurityExtension (stateless durable suspension)', () => {
   function mountExtension(options: Parameters<typeof createSecurityExtension>[0] = {}) {
     const built = createSecurityExtension(options);
     let handler:
@@ -148,117 +148,48 @@ describe('createSecurityExtension & ApprovalGate', () => {
 
     built.extension(mockPi);
     if (!handler) throw new Error('tool_call handler was not registered');
-    return { ...built, handler };
+    return { handler };
   }
 
-  it('suspends high-risk tool call until APPROVE resolves it', async () => {
-    const emitted: ApprovalRequiredEvent[] = [];
-    const resolved = vi.fn();
-
-    const { handler, approvalGate } = mountExtension({
-      approvalTimeoutMs: 0,
-      onApprovalRequired: (ev) => emitted.push(ev),
-      onApprovalResolved: resolved,
+  it('persists high-risk metadata via onHighRiskIntercept and immediately returns block + terminate', async () => {
+    const intercepted: PendingApprovalPayload[] = [];
+    const { handler } = mountExtension({
+      onHighRiskIntercept: async (pending) => {
+        intercepted.push(pending);
+      },
     });
 
-    let settled = false;
-    const pendingCall = handler(makeBashEvent('git push origin fix/123')).then((res) => {
-      settled = true;
-      return res;
-    });
-
-    // Wait microtask tick for handler to register approval
-    await Promise.resolve();
-    expect(settled).toBe(false);
-    expect(emitted).toHaveLength(1);
-    expect(emitted[0]).toMatchObject({
-      toolName: 'bash',
-      commandOrArgs: 'git push origin fix/123',
-      riskLevel: 'HIGH',
-    });
-    expect(approvalGate.hasPending(emitted[0].approvalId)).toBe(true);
-
-    expect(approvalGate.resolveApproval(emitted[0].approvalId, 'APPROVE', 'LGTM')).toBe(true);
-    expect(approvalGate.resolveApproval(emitted[0].approvalId, 'REJECT')).toBe(false);
-
-    const result = await pendingCall;
-    expect(settled).toBe(true);
-    expect(result).toBeUndefined();
-    expect(resolved).toHaveBeenCalledWith({
-      approvalId: emitted[0].approvalId,
-      decision: 'APPROVE',
-      reason: 'LGTM',
-      toolName: 'bash',
-      ruleId: 'bash_git_push',
-    });
-  });
-
-  it('blocks high-risk GitHub MCP PR call when REJECTed with reason', async () => {
-    const emitted: ApprovalRequiredEvent[] = [];
-    const { handler, approvalGate } = mountExtension({
-      approvalTimeoutMs: 0,
-      onApprovalRequired: (ev) => emitted.push(ev),
-    });
-
-    const pendingCall = handler(
-      makeCustomEvent('mcp__github__create_pull_request', { title: 'Unsafe PR' })
+    const result = await handler(
+      makeCustomEvent(
+        'mcp__github__create_pull_request',
+        { owner: 'acme', repo: 'app', title: 'Fix bug', head: 'fix', base: 'main' },
+        'tc_pr_42'
+      )
     );
-    await Promise.resolve();
 
-    expect(emitted).toHaveLength(1);
-    approvalGate.resolveApproval(emitted[0].approvalId, 'REJECT', 'Need more tests first');
+    expect(intercepted).toHaveLength(1);
+    expect(intercepted[0]).toMatchObject({
+      toolCallId: 'tc_pr_42',
+      toolName: 'mcp__github__create_pull_request',
+      toolArgs: { owner: 'acme', repo: 'app', title: 'Fix bug', head: 'fix', base: 'main' },
+      riskLevel: 'HIGH',
+      ruleId: 'github_mcp_write',
+    });
+    expect(intercepted[0].approvalId).toMatch(/^appr_/);
 
-    const result = await pendingCall;
     expect(result).toEqual({
       block: true,
-      reason: 'Action rejected by reviewer: Need more tests first',
+      terminate: true,
+      reason: expect.stringMatching(new RegExp(`^WAITING_APPROVAL:${intercepted[0].approvalId}:`)),
     });
   });
 
-  it('auto-rejects when approval timeout expires', async () => {
-    vi.useFakeTimers();
-    const emitted: ApprovalRequiredEvent[] = [];
-    const { handler } = mountExtension({
-      approvalTimeoutMs: 5000,
-      onApprovalRequired: (ev) => emitted.push(ev),
-    });
-
-    const pendingCall = handler(makeBashEvent('rm -rf dist'));
-    await Promise.resolve();
-    expect(emitted).toHaveLength(1);
-
-    await vi.advanceTimersByTimeAsync(5000);
-    const result = await pendingCall;
-    expect(result?.block).toBe(true);
-    expect(result?.reason).toContain('timed out after 5000ms');
-  });
-
-  it('rejectAll wakes up all pending approvals cleanly', async () => {
-    const gate = new ApprovalGate();
-    const { handler } = mountExtension({
-      approvalGate: gate,
-      approvalTimeoutMs: 0,
-    });
-
-    const p1 = handler(makeBashEvent('git push'));
-    const p2 = handler(makeBashEvent('rm -rf build'));
-    await Promise.resolve();
-
-    expect(gate.getPending()).toHaveLength(2);
-    expect(gate.rejectAll('Server shutting down')).toBe(2);
-    expect(gate.getPending()).toHaveLength(0);
-
-    const [r1, r2] = await Promise.all([p1, p2]);
-    expect(r1).toEqual({ block: true, reason: 'Action rejected by reviewer: Server shutting down' });
-    expect(r2).toEqual({ block: true, reason: 'Action rejected by reviewer: Server shutting down' });
-  });
-
-  it('passes safe tool calls immediately without emitting approval_required', async () => {
-    const onApprovalRequired = vi.fn();
-    const { handler } = mountExtension({ onApprovalRequired });
+  it('allows safe tool calls immediately without calling onHighRiskIntercept', async () => {
+    const onHighRiskIntercept = vi.fn();
+    const { handler } = mountExtension({ onHighRiskIntercept });
 
     const res = await handler(makeBashEvent('pytest -q'));
     expect(res).toBeUndefined();
-    expect(onApprovalRequired).not.toHaveBeenCalled();
+    expect(onHighRiskIntercept).not.toHaveBeenCalled();
   });
 });

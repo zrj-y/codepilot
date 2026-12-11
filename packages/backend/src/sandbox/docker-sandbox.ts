@@ -10,6 +10,7 @@ export const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
 export const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
 export const SANDBOX_UID = 1000;
 export const SANDBOX_GID = 1000;
+export const DEFAULT_MAX_SNAPSHOT_BYTES = 20 * 1024 * 1024; // 20 MiB
 
 export interface TerminalChunkEvent {
   stream: 'stdout' | 'stderr';
@@ -411,6 +412,61 @@ export class HardenedDockerSandbox {
       throw new Error(`File not found in sandbox: ${filePath}`);
     }
     return content;
+  }
+
+  /**
+   * Exports /workspace as an in-memory tar archive buffer for durable approval persistence.
+   * Rejects immediately if the archive exceeds maxBytes.
+   */
+  public async exportWorkspaceSnapshot(maxBytes = DEFAULT_MAX_SNAPSHOT_BYTES): Promise<Buffer> {
+    const container = this.ensureRunningContainer();
+    const archiveStream = await container.getArchive({ path: WORKSPACE_ROOT });
+
+    return new Promise<Buffer>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      let settled = false;
+
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        (archiveStream as unknown as { destroy?: () => void }).destroy?.();
+        reject(err);
+      };
+
+      archiveStream.on('data', (chunk: unknown) => {
+        if (settled) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+        totalBytes += buf.length;
+        if (totalBytes > maxBytes) {
+          fail(
+            new Error(
+              `Workspace snapshot exceeds maximum allowed size (${totalBytes} > ${maxBytes} bytes).`
+            )
+          );
+          return;
+        }
+        chunks.push(buf);
+      });
+
+      archiveStream.on('end', () => {
+        if (settled) return;
+        settled = true;
+        resolve(Buffer.concat(chunks));
+      });
+
+      archiveStream.on('error', (err: Error) => fail(err));
+    });
+  }
+
+  /**
+   * Restores a /workspace tar archive previously captured by exportWorkspaceSnapshot.
+   */
+  public async restoreWorkspaceSnapshot(tarBuffer: Buffer): Promise<void> {
+    const container = this.ensureRunningContainer();
+    const pass = new PassThrough();
+    pass.end(tarBuffer);
+    await container.putArchive(pass, { path: '/' });
   }
 
   /**
