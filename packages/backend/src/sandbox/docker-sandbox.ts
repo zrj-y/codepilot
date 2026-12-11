@@ -1,0 +1,567 @@
+import Docker from 'dockerode';
+import tar from 'tar-stream';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import { readFileSync } from 'node:fs';
+
+export const WORKSPACE_ROOT = '/workspace';
+export const DEFAULT_SANDBOX_IMAGE = 'codepilot-sandbox:latest';
+export const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
+export const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
+export const SANDBOX_UID = 1000;
+export const SANDBOX_GID = 1000;
+
+export interface TerminalChunkEvent {
+  stream: 'stdout' | 'stderr';
+  chunk: string;
+}
+
+export interface ExecResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  durationMs: number;
+}
+
+export interface SandboxFileEntry {
+  path: string;
+  size: number;
+}
+
+export interface HardenedSandboxOptions {
+  sessionId: string;
+  image?: string;
+  runtime?: string;
+  commandTimeoutMs?: number;
+  idleTimeoutMs?: number;
+  docker?: Docker;
+  onTerminalChunk?: (event: TerminalChunkEvent) => void;
+  onIdleDestroy?: (sandboxId: string) => void;
+}
+
+export interface DockerClientConfig {
+  dockerHost?: string;
+  platform?: NodeJS.Platform;
+  certPath?: string;
+  tlsVerify?: boolean;
+}
+
+/**
+ * Resolves cross-platform Docker Engine connection options.
+ * Priority: DOCKER_HOST env > Windows named pipe > Unix domain socket.
+ */
+export function resolveDockerOptions(config: DockerClientConfig = {}): Docker.DockerOptions {
+  const dockerHost = config.dockerHost ?? process.env.DOCKER_HOST;
+  const platform = config.platform ?? process.platform;
+
+  if (dockerHost && dockerHost.trim().length > 0) {
+    const trimmed = dockerHost.trim();
+    if (trimmed.startsWith('unix://')) {
+      return { socketPath: trimmed.slice('unix://'.length) };
+    }
+    if (trimmed.startsWith('npipe://')) {
+      return { socketPath: trimmed.slice('npipe://'.length) };
+    }
+
+    const parsed = new URL(trimmed.replace(/^tcp:\/\//, 'http://'));
+    const certPath = config.certPath ?? process.env.DOCKER_CERT_PATH;
+    const tlsVerify = config.tlsVerify ?? process.env.DOCKER_TLS_VERIFY === '1';
+    const useHttps = parsed.protocol === 'https:' || tlsVerify || Boolean(certPath);
+
+    const options: Docker.DockerOptions = {
+      host: parsed.hostname,
+      port: parsed.port ? Number(parsed.port) : useHttps ? 2376 : 2375,
+      protocol: useHttps ? 'https' : 'http',
+    };
+
+    if (certPath) {
+      options.ca = readFileSync(path.join(certPath, 'ca.pem'));
+      options.cert = readFileSync(path.join(certPath, 'cert.pem'));
+      options.key = readFileSync(path.join(certPath, 'key.pem'));
+    }
+
+    return options;
+  }
+
+  if (platform === 'win32') {
+    return { socketPath: '//./pipe/docker_engine' };
+  }
+
+  return { socketPath: '/var/run/docker.sock' };
+}
+
+export function createDockerClient(config: DockerClientConfig = {}): Docker {
+  return new Docker(resolveDockerOptions(config));
+}
+
+/**
+ * Fail-Closed production security gate:
+ * When NODE_ENV === 'production' and SANDBOX_RUNTIME === 'runsc',
+ * Docker Engine MUST report 'runsc' in Runtimes or startup fails fatally.
+ */
+export async function verifySandboxRuntimeGate(
+  docker: Docker,
+  env: { nodeEnv?: string; sandboxRuntime?: string } = {}
+): Promise<void> {
+  const nodeEnv = env.nodeEnv ?? process.env.NODE_ENV ?? 'development';
+  const sandboxRuntime = env.sandboxRuntime ?? process.env.SANDBOX_RUNTIME ?? 'runc';
+
+  if (nodeEnv === 'production' && sandboxRuntime === 'runsc') {
+    const info = (await docker.info()) as { Runtimes?: Record<string, unknown> } | undefined;
+    const runtimes = info?.Runtimes;
+    if (!runtimes || !Object.prototype.hasOwnProperty.call(runtimes, 'runsc')) {
+      throw new Error(
+        'FATAL: Fail-Closed security gate tripped. NODE_ENV=production with SANDBOX_RUNTIME=runsc requires gVisor (runsc) in Docker Engine Runtimes.'
+      );
+    }
+  }
+}
+
+/**
+ * Normalizes any relative or absolute path strictly inside /workspace using POSIX rules.
+ */
+export function resolveWorkspacePath(inputPath: string): string {
+  const cleaned = inputPath.replace(/\\/g, '/').trim();
+  if (!cleaned || cleaned === '.') {
+    return WORKSPACE_ROOT;
+  }
+
+  const normalized = cleaned.startsWith('/')
+    ? path.posix.normalize(cleaned)
+    : path.posix.normalize(path.posix.join(WORKSPACE_ROOT, cleaned));
+
+  if (normalized === WORKSPACE_ROOT) {
+    return WORKSPACE_ROOT;
+  }
+
+  if (!normalized.startsWith(`${WORKSPACE_ROOT}/`)) {
+    throw new Error(`Path escapes sandbox workspace: ${inputPath}`);
+  }
+
+  return normalized;
+}
+
+/**
+ * Packs a map of workspace-relative paths -> file contents into an in-memory tar stream.
+ * Creates parent directory headers owned by UID/GID 1000 so non-root container users can edit them.
+ */
+export function packFilesToTar(files: Record<string, string | Buffer>): PassThrough {
+  const pack = tar.pack();
+  const createdDirs = new Set<string>();
+
+  const ensureDirHeaders = (posixRelDir: string) => {
+    if (!posixRelDir || posixRelDir === '.') return;
+    const parts = posixRelDir.split('/').filter(Boolean);
+    let current = '';
+    for (const part of parts) {
+      current = current ? `${current}/${part}` : part;
+      if (!createdDirs.has(current)) {
+        createdDirs.add(current);
+        pack.entry({
+          name: `${current}/`,
+          type: 'directory',
+          mode: 0o755,
+          uid: SANDBOX_UID,
+          gid: SANDBOX_GID,
+        });
+      }
+    }
+  };
+
+  for (const [rawPath, rawContent] of Object.entries(files)) {
+    const absPath = resolveWorkspacePath(rawPath);
+    if (absPath === WORKSPACE_ROOT) {
+      throw new Error(`Cannot overwrite workspace root as a file: ${rawPath}`);
+    }
+    const relPath = path.posix.relative(WORKSPACE_ROOT, absPath);
+    const parentDir = path.posix.dirname(relPath);
+    ensureDirHeaders(parentDir);
+
+    const data = typeof rawContent === 'string' ? Buffer.from(rawContent, 'utf8') : rawContent;
+    pack.entry(
+      {
+        name: relPath,
+        type: 'file',
+        mode: 0o644,
+        size: data.length,
+        uid: SANDBOX_UID,
+        gid: SANDBOX_GID,
+      },
+      data
+    );
+  }
+
+  pack.finalize();
+  return pack as unknown as PassThrough;
+}
+
+/**
+ * Extracts a single file buffer from a Docker getArchive tar stream.
+ */
+export async function extractSingleFileFromTar(stream: NodeJS.ReadableStream): Promise<Buffer> {
+  return new Promise<Buffer>((resolve, reject) => {
+    const extract = tar.extract();
+    let fileBuffer: Buffer | null = null;
+    let isDirectory = false;
+
+    extract.on('entry', (header, entryStream, next) => {
+      if (header.type === 'directory') {
+        isDirectory = true;
+        entryStream.resume();
+        entryStream.on('end', next);
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      entryStream.on('data', (chunk: unknown) => {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
+      });
+      entryStream.on('end', () => {
+        if (fileBuffer === null) {
+          fileBuffer = Buffer.concat(chunks);
+        }
+        next();
+      });
+      entryStream.on('error', reject);
+    });
+
+    extract.on('finish', () => {
+      if (fileBuffer !== null) {
+        resolve(fileBuffer);
+      } else if (isDirectory) {
+        reject(new Error('Target path is a directory, not a file'));
+      } else {
+        reject(new Error('No file entry found in archive'));
+      }
+    });
+
+    extract.on('error', reject);
+    stream.on('error', reject);
+    stream.pipe(extract);
+  });
+}
+
+function isDockerNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const statusCode = (err as { statusCode?: number }).statusCode;
+  return statusCode === 404;
+}
+
+export class HardenedDockerSandbox {
+  public readonly sessionId: string;
+  public readonly image: string;
+  public readonly runtime: string;
+  public readonly commandTimeoutMs: number;
+  public readonly idleTimeoutMs: number;
+
+  private readonly docker: Docker;
+  private readonly onTerminalChunk?: (event: TerminalChunkEvent) => void;
+  private readonly onIdleDestroy?: (sandboxId: string) => void;
+
+  private container: Docker.Container | null = null;
+  private containerId: string | null = null;
+  private idleTimer: NodeJS.Timeout | null = null;
+  private destroyed = false;
+
+  constructor(options: HardenedSandboxOptions) {
+    this.sessionId = options.sessionId;
+    this.image = options.image ?? process.env.SANDBOX_IMAGE ?? DEFAULT_SANDBOX_IMAGE;
+    this.runtime = options.runtime ?? process.env.SANDBOX_RUNTIME ?? 'runc';
+    this.commandTimeoutMs = options.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
+    this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+    this.docker = options.docker ?? createDockerClient();
+    this.onTerminalChunk = options.onTerminalChunk;
+    this.onIdleDestroy = options.onIdleDestroy;
+  }
+
+  public get id(): string | null {
+    return this.containerId;
+  }
+
+  public get isDestroyed(): boolean {
+    return this.destroyed;
+  }
+
+  /**
+   * Builds the hardened Docker container configuration with Cgroups limits and anti-escape flags.
+   */
+  public buildContainerConfig(): Docker.ContainerCreateOptions {
+    const hostConfig: Docker.HostConfig = {
+      Memory: 512 * 1024 * 1024, // 512 MiB
+      MemorySwap: 512 * 1024 * 1024, // Disable swap
+      NanoCpus: 1_000_000_000, // 1 vCPU
+      PidsLimit: 64, // Prevent fork bombs
+      NetworkMode: 'none', // Zero egress / no SSRF
+      CapDrop: ['ALL'],
+      SecurityOpt: ['no-new-privileges:true'],
+      AutoRemove: false,
+    };
+
+    if (this.runtime && this.runtime !== 'default') {
+      hostConfig.Runtime = this.runtime;
+    }
+
+    return {
+      Image: this.image,
+      WorkingDir: WORKSPACE_ROOT,
+      Cmd: ['sleep', 'infinity'],
+      Tty: false,
+      OpenStdin: false,
+      Labels: {
+        'codepilot.managed': 'true',
+        'codepilot.session_id': this.sessionId,
+      },
+      HostConfig: hostConfig,
+    };
+  }
+
+  /**
+   * Verifies Fail-Closed runtime gate, creates and starts the hardened sandbox container.
+   */
+  public async start(initialFiles?: Record<string, string>): Promise<string> {
+    if (this.destroyed) {
+      throw new Error('Cannot start a destroyed sandbox');
+    }
+    if (this.containerId && this.container) {
+      return this.containerId;
+    }
+
+    await verifySandboxRuntimeGate(this.docker, {
+      sandboxRuntime: this.runtime,
+    });
+
+    const container = await this.docker.createContainer(this.buildContainerConfig());
+    await container.start();
+
+    this.container = container;
+    this.containerId = container.id;
+    this.touchIdleTimer();
+
+    if (initialFiles && Object.keys(initialFiles).length > 0) {
+      await this.writeFiles(initialFiles);
+    }
+
+    return this.containerId;
+  }
+
+  private ensureRunningContainer(): Docker.Container {
+    if (this.destroyed) {
+      throw new Error('Sandbox has been destroyed');
+    }
+    if (!this.container) {
+      throw new Error('Sandbox container has not been started');
+    }
+    this.touchIdleTimer();
+    return this.container;
+  }
+
+  private touchIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    if (this.destroyed || this.idleTimeoutMs <= 0) {
+      return;
+    }
+    this.idleTimer = setTimeout(() => {
+      const destroyedId = this.containerId ?? this.sessionId;
+      void this.destroy().then(() => {
+        this.onIdleDestroy?.(destroyedId);
+      });
+    }, this.idleTimeoutMs);
+    this.idleTimer.unref?.();
+  }
+
+  /**
+   * Writes one or more files into /workspace via in-memory tar stream.
+   */
+  public async writeFiles(files: Record<string, string | Buffer>): Promise<void> {
+    const container = this.ensureRunningContainer();
+    if (Object.keys(files).length === 0) return;
+    const tarStream = packFilesToTar(files);
+    await container.putArchive(tarStream, { path: WORKSPACE_ROOT });
+  }
+
+  public async writeFile(filePath: string, content: string): Promise<void> {
+    await this.writeFiles({ [filePath]: content });
+  }
+
+  /**
+   * Reads a UTF-8 file from /workspace via tar stream. Returns null if the file does not exist.
+   */
+  public async readFileOrNull(filePath: string): Promise<string | null> {
+    const container = this.ensureRunningContainer();
+    const absPath = resolveWorkspacePath(filePath);
+    try {
+      const archiveStream = await container.getArchive({ path: absPath });
+      const buf = await extractSingleFileFromTar(archiveStream);
+      return buf.toString('utf8');
+    } catch (err) {
+      if (isDockerNotFoundError(err)) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  public async readFile(filePath: string): Promise<string> {
+    const content = await this.readFileOrNull(filePath);
+    if (content === null) {
+      throw new Error(`File not found in sandbox: ${filePath}`);
+    }
+    return content;
+  }
+
+  /**
+   * Executes a shell command inside /workspace with hard timeout and streaming stdout/stderr.
+   */
+  public async exec(command: string, options: { cwd?: string; timeoutMs?: number } = {}): Promise<ExecResult> {
+    const container = this.ensureRunningContainer();
+    const timeoutMs = options.timeoutMs ?? this.commandTimeoutMs;
+    const workDir = options.cwd ? resolveWorkspacePath(options.cwd) : WORKSPACE_ROOT;
+    const startedAt = Date.now();
+
+    const timeoutSeconds = Math.max(1, Math.ceil(timeoutMs / 1000));
+    const cmd = ['timeout', '-k', '2', String(timeoutSeconds), 'bash', '-lc', command];
+
+    const execInstance = await container.exec({
+      Cmd: cmd,
+      WorkingDir: workDir,
+      AttachStdout: true,
+      AttachStderr: true,
+      Tty: false,
+    });
+
+    const rawStream = await execInstance.start({ hijack: true, stdin: false });
+
+    const stdoutPass = new PassThrough();
+    const stderrPass = new PassThrough();
+    const stdoutChunks: string[] = [];
+    const stderrChunks: string[] = [];
+
+    stdoutPass.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      stdoutChunks.push(text);
+      this.onTerminalChunk?.({ stream: 'stdout', chunk: text });
+    });
+
+    stderrPass.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      stderrChunks.push(text);
+      this.onTerminalChunk?.({ stream: 'stderr', chunk: text });
+    });
+
+    this.docker.modem.demuxStream(rawStream, stdoutPass, stderrPass);
+
+    let timedOut = false;
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        stdoutPass.end();
+        stderrPass.end();
+        if (err) reject(err);
+        else resolve();
+      };
+
+      // Host-side safety timeout slightly above container `timeout -k 2`
+      const timer = setTimeout(() => {
+        timedOut = true;
+        const msg = `\n[sandbox] Command timed out after ${timeoutMs}ms\n`;
+        stderrChunks.push(msg);
+        this.onTerminalChunk?.({ stream: 'stderr', chunk: msg });
+        (rawStream as unknown as { destroy?: () => void }).destroy?.();
+        finish();
+      }, timeoutMs + 2500);
+
+      rawStream.on('end', () => finish());
+      rawStream.on('close', () => finish());
+      rawStream.on('error', (err: Error) => finish(err));
+    });
+
+    let exitCode = timedOut ? 124 : 0;
+    if (!timedOut) {
+      const inspectData = await execInstance.inspect();
+      exitCode = inspectData.ExitCode ?? 0;
+      if (exitCode === 124) {
+        timedOut = true;
+      }
+    }
+
+    this.touchIdleTimer();
+
+    return {
+      exitCode,
+      stdout: stdoutChunks.join(''),
+      stderr: stderrChunks.join(''),
+      timedOut,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  /**
+   * Lists workspace files (relative to /workspace), excluding .git and node_modules.
+   */
+  public async listFiles(subDir = '.'): Promise<SandboxFileEntry[]> {
+    const targetDir = resolveWorkspacePath(subDir);
+    const script = [
+      'python3 -c',
+      `"import os, json`,
+      `root = ${JSON.stringify(targetDir)}`,
+      `out = []`,
+      `for dp, dn, fn in os.walk(root):`,
+      `    dn[:] = sorted([d for d in dn if d not in ('.git', 'node_modules', '__pycache__', '.pytest_cache', '.venv')])`,
+      `    for f in sorted(fn):`,
+      `        p = os.path.join(dp, f)`,
+      `        rel = os.path.relpath(p, '/workspace').replace('\\\\\\\\', '/')`,
+      `        out.append({'path': rel, 'size': os.path.getsize(p)})`,
+      `print(json.dumps(out))"`,
+    ].join(' ');
+
+    const res = await this.exec(script);
+    if (res.exitCode !== 0) {
+      throw new Error(`Failed to list sandbox files: ${res.stderr || res.stdout}`);
+    }
+    return JSON.parse(res.stdout.trim() || '[]') as SandboxFileEntry[];
+  }
+
+  /**
+   * Stops and removes the underlying container and cancels idle GC timer.
+   */
+  public async destroy(): Promise<void> {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+
+    if (this.destroyed) {
+      return;
+    }
+    this.destroyed = true;
+
+    if (!this.container) {
+      return;
+    }
+
+    const target = this.container;
+    this.container = null;
+
+    try {
+      await target.stop({ t: 2 });
+    } catch {
+      // Container may already be stopped
+    }
+
+    try {
+      await target.remove({ force: true });
+    } catch (err) {
+      if (!isDockerNotFoundError(err)) {
+        throw err;
+      }
+    }
+  }
+}

@@ -1,0 +1,232 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { PassThrough, Readable } from 'node:stream';
+import type Docker from 'dockerode';
+import {
+  HardenedDockerSandbox,
+  resolveDockerOptions,
+  verifySandboxRuntimeGate,
+  resolveWorkspacePath,
+  packFilesToTar,
+  extractSingleFileFromTar,
+  WORKSPACE_ROOT,
+} from './docker-sandbox.js';
+
+describe('resolveDockerOptions', () => {
+  it('uses DOCKER_HOST when specified (tcp / unix / npipe)', () => {
+    expect(resolveDockerOptions({ dockerHost: 'tcp://10.0.0.5:2376', tlsVerify: true })).toMatchObject({
+      host: '10.0.0.5',
+      port: 2376,
+      protocol: 'https',
+    });
+    expect(resolveDockerOptions({ dockerHost: 'unix:///var/run/custom.sock' })).toEqual({
+      socketPath: '/var/run/custom.sock',
+    });
+    expect(resolveDockerOptions({ dockerHost: 'npipe:////./pipe/docker_engine' })).toEqual({
+      socketPath: '//./pipe/docker_engine',
+    });
+  });
+
+  it('uses Windows named pipe on win32 when DOCKER_HOST is unset', () => {
+    expect(resolveDockerOptions({ dockerHost: '', platform: 'win32' })).toEqual({
+      socketPath: '//./pipe/docker_engine',
+    });
+  });
+
+  it('uses unix socket on linux/darwin when DOCKER_HOST is unset', () => {
+    expect(resolveDockerOptions({ dockerHost: '', platform: 'linux' })).toEqual({
+      socketPath: '/var/run/docker.sock',
+    });
+    expect(resolveDockerOptions({ dockerHost: '', platform: 'darwin' })).toEqual({
+      socketPath: '/var/run/docker.sock',
+    });
+  });
+});
+
+describe('verifySandboxRuntimeGate', () => {
+  it('throws fatal error in production + runsc when runsc is absent', async () => {
+    const mockDocker = {
+      info: vi.fn().mockResolvedValue({ Runtimes: { runc: {} } }),
+    } as unknown as Docker;
+
+    await expect(
+      verifySandboxRuntimeGate(mockDocker, { nodeEnv: 'production', sandboxRuntime: 'runsc' })
+    ).rejects.toThrow(/Fail-Closed/);
+  });
+
+  it('passes in production + runsc when runsc is registered', async () => {
+    const mockDocker = {
+      info: vi.fn().mockResolvedValue({ Runtimes: { runc: {}, runsc: {} } }),
+    } as unknown as Docker;
+
+    await expect(
+      verifySandboxRuntimeGate(mockDocker, { nodeEnv: 'production', sandboxRuntime: 'runsc' })
+    ).resolves.toBeUndefined();
+  });
+
+  it('skips runsc check in development', async () => {
+    const mockDocker = {
+      info: vi.fn(),
+    } as unknown as Docker;
+
+    await expect(
+      verifySandboxRuntimeGate(mockDocker, { nodeEnv: 'development', sandboxRuntime: 'runc' })
+    ).resolves.toBeUndefined();
+    expect(mockDocker.info).not.toHaveBeenCalled();
+  });
+});
+
+describe('resolveWorkspacePath', () => {
+  it('normalizes relative and workspace paths', () => {
+    expect(resolveWorkspacePath('.')).toBe(WORKSPACE_ROOT);
+    expect(resolveWorkspacePath('src/app.py')).toBe('/workspace/src/app.py');
+    expect(resolveWorkspacePath('/workspace/tests/test_app.py')).toBe('/workspace/tests/test_app.py');
+    expect(resolveWorkspacePath('src\\nested\\file.ts')).toBe('/workspace/src/nested/file.ts');
+  });
+
+  it('blocks path traversal outside /workspace', () => {
+    expect(() => resolveWorkspacePath('../etc/passwd')).toThrow(/escapes sandbox workspace/);
+    expect(() => resolveWorkspacePath('/etc/passwd')).toThrow(/escapes sandbox workspace/);
+  });
+});
+
+describe('tar-stream helpers', () => {
+  it('packs and extracts file content cleanly', async () => {
+    const packed = packFilesToTar({ 'src/hello.txt': 'hello codepilot' });
+    const extracted = await extractSingleFileFromTar(packed);
+    expect(extracted.toString('utf8')).toBe('hello codepilot');
+  });
+});
+
+describe('HardenedDockerSandbox', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('builds hardened container config with Cgroups and anti-escape options', () => {
+    const mockDocker = {} as Docker;
+    const sandbox = new HardenedDockerSandbox({
+      sessionId: 'sess_1',
+      runtime: 'runsc',
+      docker: mockDocker,
+    });
+
+    const cfg = sandbox.buildContainerConfig();
+    expect(cfg.Image).toBe('codepilot-sandbox:latest');
+    expect(cfg.WorkingDir).toBe('/workspace');
+    expect(cfg.HostConfig).toMatchObject({
+      Memory: 512 * 1024 * 1024,
+      MemorySwap: 512 * 1024 * 1024,
+      NanoCpus: 1_000_000_000,
+      PidsLimit: 64,
+      NetworkMode: 'none',
+      CapDrop: ['ALL'],
+      SecurityOpt: ['no-new-privileges:true'],
+      Runtime: 'runsc',
+    });
+  });
+
+  it('starts container, seeds files, reads missing/existing files, and handles exec streaming', async () => {
+    const putArchive = vi.fn().mockResolvedValue(undefined);
+    const getArchive = vi.fn().mockImplementation(async ({ path: reqPath }: { path: string }) => {
+      if (reqPath === '/workspace/missing.txt') {
+        const err = new Error('No such container path') as Error & { statusCode: number };
+        err.statusCode = 404;
+        throw err;
+      }
+      return packFilesToTar({ 'app.py': 'print(42)' });
+    });
+
+    const execInspect = vi.fn().mockResolvedValue({ ExitCode: 0 });
+    const execStart = vi.fn().mockImplementation(async () => {
+      const stream = new PassThrough();
+      queueMicrotask(() => {
+        stream.write('ok\n');
+        stream.end();
+      });
+      return stream;
+    });
+
+    const containerExec = vi.fn().mockResolvedValue({
+      start: execStart,
+      inspect: execInspect,
+    });
+
+    const mockContainer = {
+      id: 'ctr_abc123',
+      start: vi.fn().mockResolvedValue(undefined),
+      putArchive,
+      getArchive,
+      exec: containerExec,
+      stop: vi.fn().mockResolvedValue(undefined),
+      remove: vi.fn().mockResolvedValue(undefined),
+    };
+
+    const mockDocker = {
+      info: vi.fn().mockResolvedValue({ Runtimes: { runc: {} } }),
+      createContainer: vi.fn().mockResolvedValue(mockContainer),
+      modem: {
+        demuxStream: (src: Readable, out: PassThrough, _err: PassThrough) => {
+          src.pipe(out, { end: false });
+        },
+      },
+    } as unknown as Docker;
+
+    const chunks: string[] = [];
+    const sandbox = new HardenedDockerSandbox({
+      sessionId: 'sess_2',
+      runtime: 'runc',
+      docker: mockDocker,
+      idleTimeoutMs: 0,
+      onTerminalChunk: (ev) => chunks.push(`${ev.stream}:${ev.chunk}`),
+    });
+
+    const id = await sandbox.start({ 'app.py': 'print(42)' });
+    expect(id).toBe('ctr_abc123');
+    expect(putArchive).toHaveBeenCalledTimes(1);
+
+    expect(await sandbox.readFileOrNull('missing.txt')).toBeNull();
+    expect(await sandbox.readFile('app.py')).toBe('print(42)');
+
+    const execRes = await sandbox.exec('python3 app.py');
+    expect(execRes.exitCode).toBe(0);
+    expect(execRes.stdout).toBe('ok\n');
+    expect(chunks).toContain('stdout:ok\n');
+
+    await sandbox.destroy();
+    await sandbox.destroy(); // idempotent
+    expect(mockContainer.stop).toHaveBeenCalledTimes(1);
+    expect(mockContainer.remove).toHaveBeenCalledTimes(1);
+  });
+
+  it('auto-destroys idle sandbox after idleTimeoutMs', async () => {
+    const mockContainer = {
+      id: 'ctr_idle',
+      start: vi.fn().mockResolvedValue(undefined),
+      stop: vi.fn().mockResolvedValue(undefined),
+      remove: vi.fn().mockResolvedValue(undefined),
+    };
+    const mockDocker = {
+      createContainer: vi.fn().mockResolvedValue(mockContainer),
+    } as unknown as Docker;
+
+    const onIdleDestroy = vi.fn();
+    const sandbox = new HardenedDockerSandbox({
+      sessionId: 'sess_idle',
+      runtime: 'runc',
+      docker: mockDocker,
+      idleTimeoutMs: 5000,
+      onIdleDestroy,
+    });
+
+    await sandbox.start();
+    expect(sandbox.isDestroyed).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(sandbox.isDestroyed).toBe(true);
+    expect(onIdleDestroy).toHaveBeenCalledWith('ctr_idle');
+  });
+});
