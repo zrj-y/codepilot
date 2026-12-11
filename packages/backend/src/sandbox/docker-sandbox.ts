@@ -416,7 +416,14 @@ export class HardenedDockerSandbox {
   /**
    * Executes a shell command inside /workspace with hard timeout and streaming stdout/stderr.
    */
-  public async exec(command: string, options: { cwd?: string; timeoutMs?: number } = {}): Promise<ExecResult> {
+  public async exec(
+    command: string,
+    options: {
+      cwd?: string;
+      timeoutMs?: number;
+      onChunk?: (event: TerminalChunkEvent) => void;
+    } = {}
+  ): Promise<ExecResult> {
     const container = this.ensureRunningContainer();
     const timeoutMs = options.timeoutMs ?? this.commandTimeoutMs;
     const workDir = options.cwd ? resolveWorkspacePath(options.cwd) : WORKSPACE_ROOT;
@@ -443,13 +450,17 @@ export class HardenedDockerSandbox {
     stdoutPass.on('data', (chunk: Buffer) => {
       const text = chunk.toString('utf8');
       stdoutChunks.push(text);
-      this.onTerminalChunk?.({ stream: 'stdout', chunk: text });
+      const event: TerminalChunkEvent = { stream: 'stdout', chunk: text };
+      this.onTerminalChunk?.(event);
+      options.onChunk?.(event);
     });
 
     stderrPass.on('data', (chunk: Buffer) => {
       const text = chunk.toString('utf8');
       stderrChunks.push(text);
-      this.onTerminalChunk?.({ stream: 'stderr', chunk: text });
+      const event: TerminalChunkEvent = { stream: 'stderr', chunk: text };
+      this.onTerminalChunk?.(event);
+      options.onChunk?.(event);
     });
 
     this.docker.modem.demuxStream(rawStream, stdoutPass, stderrPass);
@@ -473,7 +484,9 @@ export class HardenedDockerSandbox {
         timedOut = true;
         const msg = `\n[sandbox] Command timed out after ${timeoutMs}ms\n`;
         stderrChunks.push(msg);
-        this.onTerminalChunk?.({ stream: 'stderr', chunk: msg });
+        const event: TerminalChunkEvent = { stream: 'stderr', chunk: msg };
+        this.onTerminalChunk?.(event);
+        options.onChunk?.(event);
         (rawStream as unknown as { destroy?: () => void }).destroy?.();
         finish();
       }, timeoutMs + 2500);
