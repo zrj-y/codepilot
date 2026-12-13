@@ -1,0 +1,1055 @@
+import { randomUUID } from 'node:crypto';
+import { eq } from 'drizzle-orm';
+import type { SessionEntry, SessionManager as PiSessionManager } from '@earendil-works/pi-coding-agent';
+import type {
+  ApplyApprovalOutcomeResult,
+  ApprovalExecOutcome,
+  ApprovalToolTarget,
+  ContextManager,
+} from './context-manager.js';
+import { DEFAULT_MAX_SNAPSHOT_BYTES, WORKSPACE_ROOT } from './sandbox/docker-sandbox.js';
+import {
+  sessions as sessionsTable,
+  type ApprovalDecision,
+  type Database,
+  type DrizzleDb,
+  type MessageRecord,
+  type MessageRepository,
+  type MessageRole,
+  type ResolveWaitingNodeOutcome,
+  type SessionContextEntryRecord,
+  type SessionRecord,
+  type SessionRepository,
+  type SnapshotRepository,
+  type TaskNodeRecord,
+  type TaskNodeRepository,
+  type TaskNodeType,
+  type TaskRecord,
+  type TaskRepository,
+  type WorkspaceSnapshotRecord,
+} from './storage/index.js';
+
+export const DEFAULT_MAX_WORKSPACE_SNAPSHOT_BYTES = DEFAULT_MAX_SNAPSHOT_BYTES;
+
+export class WorkspaceSnapshotSizeLimitError extends Error {
+  public readonly sessionId: string;
+  public readonly sizeBytes: number;
+  public readonly maxBytes: number;
+
+  constructor(sessionId: string, sizeBytes: number, maxBytes: number) {
+    super(
+      `Workspace snapshot for session "${sessionId}" is ${sizeBytes} bytes, exceeding limit of ${maxBytes} bytes.`
+    );
+    this.name = 'WorkspaceSnapshotSizeLimitError';
+    this.sessionId = sessionId;
+    this.sizeBytes = sizeBytes;
+    this.maxBytes = maxBytes;
+  }
+}
+
+export class TaskStateTransitionError extends Error {
+  public readonly sessionId: string;
+  public readonly taskId: string | null;
+  public readonly nodeId: string | null;
+
+  constructor(
+    sessionId: string,
+    message: string,
+    ids: { taskId?: string | null; nodeId?: string | null } = {}
+  ) {
+    super(message);
+    this.name = 'TaskStateTransitionError';
+    this.sessionId = sessionId;
+    this.taskId = ids.taskId ?? null;
+    this.nodeId = ids.nodeId ?? null;
+  }
+}
+
+export class MessageConflictError extends Error {
+  public readonly sessionId: string;
+  public readonly messageId: string;
+
+  constructor(sessionId: string, messageId: string) {
+    super(`Message "${messageId}" already exists (session "${sessionId}").`);
+    this.name = 'MessageConflictError';
+    this.sessionId = sessionId;
+    this.messageId = messageId;
+  }
+}
+
+export interface TaskCoordinatorOptions {
+  db: Database;
+  sessions: SessionRepository;
+  tasks: TaskRepository;
+  taskNodes: TaskNodeRepository;
+  messages: MessageRepository;
+  snapshots: SnapshotRepository;
+  contextManager: ContextManager;
+  maxSnapshotBytes?: number;
+}
+
+export interface PiDeltaEntriesInput {
+  piSessionManager: PiSessionManager;
+  committedEntryIds: Iterable<string>;
+}
+
+export interface TurnMessageInput {
+  id: string;
+  content: string;
+  role?: MessageRole;
+  parentId?: string | null;
+}
+
+export interface TurnArtifactsInput {
+  contextEntries?: readonly SessionEntry[];
+  piDelta?: PiDeltaEntriesInput;
+  message?: TurnMessageInput;
+  workspaceSnapshot?: Buffer;
+}
+
+export interface StartUserTurnInput {
+  sessionId: string;
+  messageId: string;
+  content: string;
+  parentMessageId?: string | null;
+  taskId?: string;
+  turnNodeId?: string;
+  userContextEntry?: SessionEntry;
+  now?: number;
+}
+
+export type StartUserTurnResult =
+  | {
+      status: 'started';
+      session: SessionRecord;
+      task: TaskRecord;
+      turnNode: TaskNodeRecord;
+      userMessage: MessageRecord;
+      userContextRecord: SessionContextEntryRecord | null;
+    }
+  | { status: 'session_not_found' }
+  | { status: 'session_not_ready'; session: SessionRecord }
+  | { status: 'session_destroyed'; session: SessionRecord }
+  | { status: 'session_busy'; session: SessionRecord; activeTaskId: string | null };
+
+export interface CommitTurnCompletedInput extends TurnArtifactsInput {
+  sessionId: string;
+  taskId: string;
+  turnNodeId: string;
+  turnOutput?: Record<string, unknown> | null;
+  now?: number;
+}
+
+export interface CommitTurnCompletedResult {
+  session: SessionRecord;
+  task: TaskRecord;
+  turnNode: TaskNodeRecord;
+  message: MessageRecord | null;
+  snapshot: WorkspaceSnapshotRecord | null;
+  persistedContextEntries: SessionContextEntryRecord[];
+}
+
+export interface WaitingNodeCreateInput {
+  id: string;
+  type: TaskNodeType;
+  input: Record<string, unknown>;
+}
+
+export interface CommitTurnWaitingInput extends TurnArtifactsInput {
+  sessionId: string;
+  taskId: string;
+  turnNodeId: string;
+  turnOutput?: Record<string, unknown> | null;
+  turnReason?: string | null;
+  waitingNode: WaitingNodeCreateInput;
+  now?: number;
+}
+
+export interface CommitTurnWaitingResult {
+  task: TaskRecord;
+  completedTurnNode: TaskNodeRecord;
+  waitingNode: TaskNodeRecord;
+  message: MessageRecord | null;
+  snapshot: WorkspaceSnapshotRecord | null;
+  persistedContextEntries: SessionContextEntryRecord[];
+}
+
+export interface CommitTurnFailedInput extends TurnArtifactsInput {
+  sessionId: string;
+  taskId: string;
+  turnNodeId: string;
+  errorMessage: string;
+  now?: number;
+}
+
+export interface CommitTurnFailedResult {
+  session: SessionRecord;
+  task: TaskRecord;
+  turnNode: TaskNodeRecord;
+  message: MessageRecord | null;
+  snapshot: WorkspaceSnapshotRecord | null;
+  persistedContextEntries: SessionContextEntryRecord[];
+}
+
+export interface ClaimWaitingNodeInput {
+  sessionId: string;
+  nodeId: string;
+  outcome: ResolveWaitingNodeOutcome;
+  output?: Record<string, unknown> | null;
+  reason?: string | null;
+  mode: 'resume' | 'cancel';
+  nextTurnNodeId?: string;
+  nextTurnInput?: Record<string, unknown>;
+  now?: number;
+}
+
+export type ClaimWaitingNodeResult =
+  | {
+      status: 'claimed';
+      resolvedNode: TaskNodeRecord;
+      task: TaskRecord;
+      nextTurnNode: TaskNodeRecord;
+    }
+  | {
+      status: 'cancelled';
+      resolvedNode: TaskNodeRecord;
+      task: TaskRecord;
+      session: SessionRecord;
+    }
+  | { status: 'not_found' }
+  | { status: 'already_resolved'; record: TaskNodeRecord }
+  | { status: 'not_waiting'; record: TaskNodeRecord };
+
+export interface RecordApprovalOutcomeInput {
+  sessionId: string;
+  taskId: string;
+  approval: ApprovalToolTarget;
+  decision: ApprovalDecision;
+  reason?: string;
+  execOutcome?: ApprovalExecOutcome;
+  messageId: string;
+  parentMessageId?: string | null;
+  workspaceSnapshot?: Buffer;
+  cwd?: string;
+  now?: number;
+}
+
+export interface RecordApprovalOutcomeResult {
+  approvalOutcome: ApplyApprovalOutcomeResult;
+  message: MessageRecord;
+  snapshot: WorkspaceSnapshotRecord | null;
+}
+
+export interface DestroySessionResult {
+  session: SessionRecord;
+  cancelledTask: TaskRecord | null;
+  cancelledNodes: TaskNodeRecord[];
+}
+
+function generateId(prefix: string): string {
+  return `${prefix}_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+}
+
+/**
+ * Coordinates atomic multi-table PostgreSQL transactions over the 6 pure Drizzle
+ * repositories and `ContextManager`. Contains no Docker, Redis, or Pi runtime I/O.
+ */
+export class TaskCoordinator {
+  private readonly db: Database;
+  private readonly sessions: SessionRepository;
+  private readonly tasks: TaskRepository;
+  private readonly taskNodes: TaskNodeRepository;
+  private readonly messages: MessageRepository;
+  private readonly snapshots: SnapshotRepository;
+  private readonly contextManager: ContextManager;
+  private readonly maxSnapshotBytes: number;
+
+  constructor(options: TaskCoordinatorOptions) {
+    this.db = options.db;
+    this.sessions = options.sessions;
+    this.tasks = options.tasks;
+    this.taskNodes = options.taskNodes;
+    this.messages = options.messages;
+    this.snapshots = options.snapshots;
+    this.contextManager = options.contextManager;
+    this.maxSnapshotBytes = options.maxSnapshotBytes ?? DEFAULT_MAX_WORKSPACE_SNAPSHOT_BYTES;
+  }
+
+  private assertSnapshotSize(sessionId: string, archiveBytes: Buffer | undefined): void {
+    if (archiveBytes && archiveBytes.length > this.maxSnapshotBytes) {
+      throw new WorkspaceSnapshotSizeLimitError(
+        sessionId,
+        archiveBytes.length,
+        this.maxSnapshotBytes
+      );
+    }
+  }
+
+  /**
+   * Acquires an exclusive row lock on `sessions(id)` as the first lock in every multi-table
+   * transaction so concurrent operations on the same session follow one canonical lock order
+   * (`sessions` -> `tasks` / `task_nodes`) and cannot deadlock.
+   */
+  private async lockSessionForUpdate(
+    sessionId: string,
+    tx: DrizzleDb
+  ): Promise<SessionRecord | null> {
+    const [row] = await tx
+      .select()
+      .from(sessionsTable)
+      .where(eq(sessionsTable.id, sessionId))
+      .for('update')
+      .limit(1);
+    return row ?? null;
+  }
+
+  private async insertMessageStrict(
+    sessionId: string,
+    msg: TurnMessageInput,
+    ts: number,
+    tx: DrizzleDb
+  ): Promise<MessageRecord> {
+    const parentId =
+      msg.parentId !== undefined
+        ? msg.parentId
+        : await this.messages.findLatestIdBySession(sessionId, tx);
+
+    const inserted = await this.messages.insertIgnoreConflict(
+      {
+        id: msg.id,
+        sessionId,
+        parentId,
+        role: msg.role ?? 'assistant',
+        content: msg.content,
+        createdAt: ts,
+      },
+      tx
+    );
+
+    if (!inserted) {
+      throw new MessageConflictError(sessionId, msg.id);
+    }
+    return inserted;
+  }
+
+  private async persistTurnArtifacts(
+    sessionId: string,
+    artifacts: TurnArtifactsInput,
+    ts: number,
+    tx: DrizzleDb
+  ): Promise<{
+    persistedContextEntries: SessionContextEntryRecord[];
+    message: MessageRecord | null;
+    snapshot: WorkspaceSnapshotRecord | null;
+  }> {
+    const persistedContextEntries: SessionContextEntryRecord[] = [];
+
+    if (artifacts.contextEntries && artifacts.contextEntries.length > 0) {
+      for (const entry of artifacts.contextEntries) {
+        persistedContextEntries.push(
+          await this.contextManager.persistEntry(sessionId, entry, tx)
+        );
+      }
+    }
+
+    if (artifacts.piDelta) {
+      const deltaRecords = await this.contextManager.persistDeltaEntries(
+        sessionId,
+        artifacts.piDelta.piSessionManager,
+        artifacts.piDelta.committedEntryIds,
+        tx
+      );
+      persistedContextEntries.push(...deltaRecords);
+    }
+
+    const message = artifacts.message
+      ? await this.insertMessageStrict(sessionId, artifacts.message, ts, tx)
+      : null;
+
+    const snapshot = artifacts.workspaceSnapshot
+      ? await this.snapshots.upsert(
+          {
+            sessionId,
+            archiveBytes: artifacts.workspaceSnapshot,
+            createdAt: ts,
+            updatedAt: ts,
+          },
+          tx
+        )
+      : null;
+
+    return { persistedContextEntries, message, snapshot };
+  }
+
+  public async createSession(input: {
+    id: string;
+    repoUrl?: string | null;
+    now?: number;
+  }): Promise<SessionRecord> {
+    const ts = input.now ?? Date.now();
+    return this.sessions.insert({
+      id: input.id,
+      repoUrl: input.repoUrl ?? null,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+  }
+
+  public async markSessionReady(
+    sessionId: string,
+    sandboxId: string,
+    now?: number
+  ): Promise<SessionRecord | null> {
+    return this.sessions.markReady(sessionId, sandboxId, now ?? Date.now());
+  }
+
+  public async rebindSandbox(
+    sessionId: string,
+    sandboxId: string,
+    expectedSandboxId: string | null,
+    now?: number
+  ): Promise<SessionRecord | null> {
+    return this.sessions.rebindSandbox(sessionId, sandboxId, expectedSandboxId, now ?? Date.now());
+  }
+
+  public async detachSandbox(
+    sessionId: string,
+    expectedSandboxId: string,
+    now?: number
+  ): Promise<SessionRecord | null> {
+    return this.sessions.detachSandbox(sessionId, expectedSandboxId, now ?? Date.now());
+  }
+
+  public async saveWorkspaceSnapshot(
+    sessionId: string,
+    archiveBytes: Buffer,
+    options: { now?: number; tx?: DrizzleDb } = {}
+  ): Promise<WorkspaceSnapshotRecord> {
+    this.assertSnapshotSize(sessionId, archiveBytes);
+    const ts = options.now ?? Date.now();
+
+    const execute = async (tx: DrizzleDb): Promise<WorkspaceSnapshotRecord> => {
+      const session = await this.lockSessionForUpdate(sessionId, tx);
+      if (!session || session.status === 'DESTROYED') {
+        throw new TaskStateTransitionError(
+          sessionId,
+          `Cannot save workspace snapshot: session "${sessionId}" is missing or destroyed.`
+        );
+      }
+
+      const snapshot = await this.snapshots.upsert(
+        {
+          sessionId,
+          archiveBytes,
+          createdAt: ts,
+          updatedAt: ts,
+        },
+        tx
+      );
+      await this.sessions.touchUpdatedAt(sessionId, ts, tx);
+      return snapshot;
+    };
+
+    return options.tx ? execute(options.tx) : this.db.transaction(execute);
+  }
+
+  /**
+   * Destroys a session atomically: cancels any active task and its RUNNING/WAITING nodes,
+   * transitions the session to terminal `DESTROYED`, and removes its stored workspace snapshot.
+   * Returns `null` if the session does not exist or is already `DESTROYED`.
+   */
+  public async destroySession(
+    sessionId: string,
+    reason = 'Session destroyed',
+    now?: number
+  ): Promise<DestroySessionResult | null> {
+    const ts = now ?? Date.now();
+
+    return this.db.transaction(async (tx) => {
+      const destroyedSession = await this.sessions.markDestroyed(sessionId, ts, tx);
+      if (!destroyedSession) {
+        return null;
+      }
+
+      let cancelledTask: TaskRecord | null = null;
+      const cancelledNodes: TaskNodeRecord[] = [];
+
+      const activeTask = await this.tasks.findActiveBySession(sessionId, tx);
+      if (activeTask) {
+        const waitingCancelled = await this.taskNodes.cancelAllWaitingByTask(
+          activeTask.id,
+          reason,
+          ts,
+          tx
+        );
+        cancelledNodes.push(...waitingCancelled);
+
+        const allNodes = await this.taskNodes.listByTask(activeTask.id, tx);
+        for (const node of allNodes) {
+          if (node.status === 'RUNNING') {
+            const stopped = await this.taskNodes.completeRunning(
+              node.id,
+              'CANCELLED',
+              { reason, resolvedAt: ts },
+              tx
+            );
+            if (stopped) {
+              cancelledNodes.push(stopped);
+            }
+          }
+        }
+
+        cancelledTask = await this.tasks.markCancelled(activeTask.id, reason, ts, tx);
+      }
+
+      await this.snapshots.deleteBySessionId(sessionId, tx);
+
+      return {
+        session: destroyedSession,
+        cancelledTask,
+        cancelledNodes,
+      };
+    });
+  }
+
+  /**
+   * Atomically starts a user turn: claims the session's `activeTaskId` slot (row-locked),
+   * persists the user message, creates the `RUNNING` task + initial `AGENT_TURN` node,
+   * and optionally persists the eager user Pi context entry.
+   */
+  public async startUserTurn(input: StartUserTurnInput): Promise<StartUserTurnResult> {
+    const ts = input.now ?? Date.now();
+    const taskId = input.taskId ?? generateId('task');
+    const turnNodeId = input.turnNodeId ?? generateId('node');
+
+    return this.db.transaction(async (tx) => {
+      const claimedSession = await this.sessions.claimActiveTask(
+        input.sessionId,
+        taskId,
+        ts,
+        tx
+      );
+
+      if (!claimedSession) {
+        const existing = await this.sessions.findById(input.sessionId, tx);
+        if (!existing) {
+          return { status: 'session_not_found' };
+        }
+        if (existing.status === 'CREATING') {
+          return { status: 'session_not_ready', session: existing };
+        }
+        if (existing.status === 'DESTROYED') {
+          return { status: 'session_destroyed', session: existing };
+        }
+        return {
+          status: 'session_busy',
+          session: existing,
+          activeTaskId: existing.activeTaskId,
+        };
+      }
+
+      const userMessage = await this.insertMessageStrict(
+        input.sessionId,
+        {
+          id: input.messageId,
+          role: 'user',
+          content: input.content,
+          parentId: input.parentMessageId,
+        },
+        ts,
+        tx
+      );
+
+      const task = await this.tasks.insert(
+        {
+          id: taskId,
+          sessionId: input.sessionId,
+          triggerMessageId: userMessage.id,
+          currentNodeId: turnNodeId,
+          createdAt: ts,
+          updatedAt: ts,
+        },
+        tx
+      );
+
+      const turnNode = await this.taskNodes.insertIgnoreConflict(
+        {
+          id: turnNodeId,
+          taskId: task.id,
+          sessionId: input.sessionId,
+          parentNodeId: null,
+          type: 'AGENT_TURN',
+          status: 'RUNNING',
+          input: {
+            messageId: userMessage.id,
+            content: input.content,
+          },
+          createdAt: ts,
+          updatedAt: ts,
+        },
+        tx
+      );
+
+      if (!turnNode) {
+        throw new TaskStateTransitionError(
+          input.sessionId,
+          `Turn node "${turnNodeId}" already exists for task "${task.id}".`,
+          { taskId: task.id, nodeId: turnNodeId }
+        );
+      }
+
+      const userContextRecord = input.userContextEntry
+        ? await this.contextManager.persistEntry(input.sessionId, input.userContextEntry, tx)
+        : null;
+
+      return {
+        status: 'started',
+        session: claimedSession,
+        task,
+        turnNode,
+        userMessage,
+        userContextRecord,
+      };
+    });
+  }
+
+  /**
+   * Atomically commits a completed turn checkpoint: persists delta context entries,
+   * optional assistant message & workspace snapshot, completes the `AGENT_TURN` node,
+   * marks the task `COMPLETED`, and releases `sessions.activeTaskId`.
+   */
+  public async commitTurnCompleted(
+    input: CommitTurnCompletedInput
+  ): Promise<CommitTurnCompletedResult> {
+    this.assertSnapshotSize(input.sessionId, input.workspaceSnapshot);
+    const ts = input.now ?? Date.now();
+
+    return this.db.transaction(async (tx) => {
+      const session = await this.lockSessionForUpdate(input.sessionId, tx);
+      if (!session || session.status === 'DESTROYED' || session.activeTaskId !== input.taskId) {
+        throw new TaskStateTransitionError(
+          input.sessionId,
+          `Cannot complete task "${input.taskId}": session "${input.sessionId}" is missing, destroyed, or not bound to this task.`,
+          { taskId: input.taskId, nodeId: input.turnNodeId }
+        );
+      }
+
+      const turnNode = await this.taskNodes.completeRunning(
+        input.turnNodeId,
+        'SUCCEEDED',
+        { output: input.turnOutput ?? null, resolvedAt: ts },
+        tx
+      );
+      if (
+        !turnNode ||
+        turnNode.taskId !== input.taskId ||
+        turnNode.sessionId !== input.sessionId ||
+        turnNode.type !== 'AGENT_TURN'
+      ) {
+        throw new TaskStateTransitionError(
+          input.sessionId,
+          `Cannot complete turn node "${input.turnNodeId}" for task "${input.taskId}" in session "${input.sessionId}".`,
+          { taskId: input.taskId, nodeId: input.turnNodeId }
+        );
+      }
+
+      const task = await this.tasks.markCompleted(input.taskId, ts, tx);
+      if (!task || task.sessionId !== input.sessionId) {
+        throw new TaskStateTransitionError(
+          input.sessionId,
+          `Cannot mark task "${input.taskId}" COMPLETED in session "${input.sessionId}".`,
+          { taskId: input.taskId, nodeId: input.turnNodeId }
+        );
+      }
+
+      const releasedSession = await this.sessions.releaseActiveTask(
+        input.sessionId,
+        input.taskId,
+        ts,
+        tx
+      );
+      if (!releasedSession) {
+        throw new TaskStateTransitionError(
+          input.sessionId,
+          `Cannot release active task "${input.taskId}" on session "${input.sessionId}".`,
+          { taskId: input.taskId, nodeId: input.turnNodeId }
+        );
+      }
+
+      const artifacts = await this.persistTurnArtifacts(input.sessionId, input, ts, tx);
+
+      return {
+        session: releasedSession,
+        task,
+        turnNode,
+        ...artifacts,
+      };
+    });
+  }
+
+  /**
+   * Atomically pauses a turn on a `WAITING` node (e.g. `APPROVAL` or `CIRCUIT_BREAKER`):
+   * persists delta context entries, optional message & workspace snapshot, completes the
+   * current `AGENT_TURN` node, inserts the `WAITING` node, and transitions the task to `WAITING`
+   * while keeping `sessions.activeTaskId` claimed.
+   */
+  public async commitTurnWaiting(input: CommitTurnWaitingInput): Promise<CommitTurnWaitingResult> {
+    this.assertSnapshotSize(input.sessionId, input.workspaceSnapshot);
+    const ts = input.now ?? Date.now();
+
+    return this.db.transaction(async (tx) => {
+      const session = await this.lockSessionForUpdate(input.sessionId, tx);
+      if (!session || session.status === 'DESTROYED' || session.activeTaskId !== input.taskId) {
+        throw new TaskStateTransitionError(
+          input.sessionId,
+          `Cannot pause task "${input.taskId}": session "${input.sessionId}" is missing, destroyed, or not bound to this task.`,
+          { taskId: input.taskId, nodeId: input.turnNodeId }
+        );
+      }
+
+      const completedTurnNode = await this.taskNodes.completeRunning(
+        input.turnNodeId,
+        'SUCCEEDED',
+        {
+          output: input.turnOutput ?? null,
+          reason: input.turnReason ?? null,
+          resolvedAt: ts,
+        },
+        tx
+      );
+      if (
+        !completedTurnNode ||
+        completedTurnNode.taskId !== input.taskId ||
+        completedTurnNode.sessionId !== input.sessionId ||
+        completedTurnNode.type !== 'AGENT_TURN'
+      ) {
+        throw new TaskStateTransitionError(
+          input.sessionId,
+          `Cannot complete turn node "${input.turnNodeId}" before waiting on task "${input.taskId}".`,
+          { taskId: input.taskId, nodeId: input.turnNodeId }
+        );
+      }
+
+      const waitingNode = await this.taskNodes.insertIgnoreConflict(
+        {
+          id: input.waitingNode.id,
+          taskId: input.taskId,
+          sessionId: input.sessionId,
+          parentNodeId: completedTurnNode.id,
+          type: input.waitingNode.type,
+          status: 'WAITING',
+          input: input.waitingNode.input,
+          createdAt: ts,
+          updatedAt: ts,
+        },
+        tx
+      );
+      if (!waitingNode) {
+        throw new TaskStateTransitionError(
+          input.sessionId,
+          `Waiting node "${input.waitingNode.id}" already exists.`,
+          { taskId: input.taskId, nodeId: input.waitingNode.id }
+        );
+      }
+
+      const task = await this.tasks.enterWaiting(input.taskId, waitingNode.id, ts, tx);
+      if (!task || task.sessionId !== input.sessionId) {
+        throw new TaskStateTransitionError(
+          input.sessionId,
+          `Cannot transition task "${input.taskId}" to WAITING on node "${waitingNode.id}".`,
+          { taskId: input.taskId, nodeId: waitingNode.id }
+        );
+      }
+
+      const artifacts = await this.persistTurnArtifacts(input.sessionId, input, ts, tx);
+      await this.sessions.touchUpdatedAt(input.sessionId, ts, tx);
+
+      return {
+        task,
+        completedTurnNode,
+        waitingNode,
+        ...artifacts,
+      };
+    });
+  }
+
+  /**
+   * Atomically marks a `RUNNING` turn and task as `FAILED` and releases `sessions.activeTaskId`.
+   * Row-level guards ensure a task that already entered `WAITING` (or a terminal state) can never
+   * be overwritten into `FAILED`.
+   */
+  public async commitTurnFailed(input: CommitTurnFailedInput): Promise<CommitTurnFailedResult> {
+    this.assertSnapshotSize(input.sessionId, input.workspaceSnapshot);
+    const ts = input.now ?? Date.now();
+
+    return this.db.transaction(async (tx) => {
+      const session = await this.lockSessionForUpdate(input.sessionId, tx);
+      if (!session || session.status === 'DESTROYED' || session.activeTaskId !== input.taskId) {
+        throw new TaskStateTransitionError(
+          input.sessionId,
+          `Cannot fail task "${input.taskId}": session "${input.sessionId}" is missing, destroyed, or not bound to this task.`,
+          { taskId: input.taskId, nodeId: input.turnNodeId }
+        );
+      }
+
+      const turnNode = await this.taskNodes.completeRunning(
+        input.turnNodeId,
+        'FAILED',
+        { reason: input.errorMessage, resolvedAt: ts },
+        tx
+      );
+      if (
+        !turnNode ||
+        turnNode.taskId !== input.taskId ||
+        turnNode.sessionId !== input.sessionId ||
+        turnNode.type !== 'AGENT_TURN'
+      ) {
+        throw new TaskStateTransitionError(
+          input.sessionId,
+          `Cannot mark turn node "${input.turnNodeId}" FAILED for task "${input.taskId}" in session "${input.sessionId}".`,
+          { taskId: input.taskId, nodeId: input.turnNodeId }
+        );
+      }
+
+      const task = await this.tasks.markFailed(input.taskId, input.errorMessage, ts, tx);
+      if (!task || task.sessionId !== input.sessionId) {
+        throw new TaskStateTransitionError(
+          input.sessionId,
+          `Cannot mark task "${input.taskId}" FAILED (it may already be WAITING or terminal).`,
+          { taskId: input.taskId, nodeId: input.turnNodeId }
+        );
+      }
+
+      const releasedSession = await this.sessions.releaseActiveTask(
+        input.sessionId,
+        input.taskId,
+        ts,
+        tx
+      );
+      if (!releasedSession) {
+        throw new TaskStateTransitionError(
+          input.sessionId,
+          `Cannot release active task "${input.taskId}" on session "${input.sessionId}".`,
+          { taskId: input.taskId, nodeId: input.turnNodeId }
+        );
+      }
+
+      const artifacts = await this.persistTurnArtifacts(input.sessionId, input, ts, tx);
+
+      return {
+        session: releasedSession,
+        task,
+        turnNode,
+        ...artifacts,
+      };
+    });
+  }
+
+  /**
+   * Atomically claims and resolves a `WAITING` node (e.g. `APPROVAL` or `CIRCUIT_BREAKER`).
+   * Concurrent submissions serialize on the `task_nodes` row lock so exactly one caller
+   * transitions the task (`resume` -> `RUNNING` + new `AGENT_TURN` node, or `cancel` -> `CANCELLED`).
+   */
+  public async claimWaitingNode(input: ClaimWaitingNodeInput): Promise<ClaimWaitingNodeResult> {
+    const ts = input.now ?? Date.now();
+
+    return this.db.transaction(async (tx) => {
+      const session = await this.lockSessionForUpdate(input.sessionId, tx);
+      if (!session) {
+        return { status: 'not_found' };
+      }
+
+      const resolved = await this.taskNodes.resolveWaiting(
+        input.sessionId,
+        input.nodeId,
+        input.outcome,
+        {
+          output: input.output ?? null,
+          reason: input.reason ?? null,
+          resolvedAt: ts,
+        },
+        tx
+      );
+
+      if (resolved.status !== 'resolved') {
+        return resolved;
+      }
+
+      const node = resolved.record;
+      if (session.status === 'DESTROYED' || session.activeTaskId !== node.taskId) {
+        throw new TaskStateTransitionError(
+          input.sessionId,
+          `Cannot resolve waiting node "${node.id}": session "${input.sessionId}" is destroyed or not bound to task "${node.taskId}".`,
+          { taskId: node.taskId, nodeId: node.id }
+        );
+      }
+
+      if (input.mode === 'cancel') {
+        const cancelledTask = await this.tasks.markCancelled(
+          node.taskId,
+          input.reason ?? null,
+          ts,
+          tx
+        );
+        if (!cancelledTask) {
+          throw new TaskStateTransitionError(
+            input.sessionId,
+            `Cannot cancel task "${node.taskId}" after resolving node "${node.id}".`,
+            { taskId: node.taskId, nodeId: node.id }
+          );
+        }
+
+        const releasedSession = await this.sessions.releaseActiveTask(
+          input.sessionId,
+          node.taskId,
+          ts,
+          tx
+        );
+        if (!releasedSession) {
+          throw new TaskStateTransitionError(
+            input.sessionId,
+            `Cannot release active task "${node.taskId}" on session "${input.sessionId}".`,
+            { taskId: node.taskId, nodeId: node.id }
+          );
+        }
+
+        return {
+          status: 'cancelled',
+          resolvedNode: node,
+          task: cancelledTask,
+          session: releasedSession,
+        };
+      }
+
+      const resumedTask = await this.tasks.resumeRunning(node.taskId, node.id, ts, tx);
+      if (!resumedTask) {
+        throw new TaskStateTransitionError(
+          input.sessionId,
+          `Cannot resume task "${node.taskId}" from waiting node "${node.id}".`,
+          { taskId: node.taskId, nodeId: node.id }
+        );
+      }
+
+      const nextTurnNodeId = input.nextTurnNodeId ?? generateId('node');
+      const nextTurnNode = await this.taskNodes.insertIgnoreConflict(
+        {
+          id: nextTurnNodeId,
+          taskId: node.taskId,
+          sessionId: input.sessionId,
+          parentNodeId: node.id,
+          type: 'AGENT_TURN',
+          status: 'RUNNING',
+          input: input.nextTurnInput ?? { resumedFromNodeId: node.id },
+          createdAt: ts,
+          updatedAt: ts,
+        },
+        tx
+      );
+      if (!nextTurnNode) {
+        throw new TaskStateTransitionError(
+          input.sessionId,
+          `Next turn node "${nextTurnNodeId}" already exists.`,
+          { taskId: node.taskId, nodeId: nextTurnNodeId }
+        );
+      }
+
+      const updatedTask = await this.tasks.setCurrentNode(node.taskId, nextTurnNode.id, ts, tx);
+      if (!updatedTask) {
+        throw new TaskStateTransitionError(
+          input.sessionId,
+          `Failed to point task "${node.taskId}" at resumed turn node "${nextTurnNode.id}".`,
+          { taskId: node.taskId, nodeId: nextTurnNode.id }
+        );
+      }
+
+      await this.sessions.touchUpdatedAt(input.sessionId, ts, tx);
+
+      return {
+        status: 'claimed',
+        resolvedNode: node,
+        task: updatedTask,
+        nextTurnNode,
+      };
+    });
+  }
+
+  /**
+   * Atomically pairs a resolved human approval outcome into Pi context entries,
+   * appends the visible continuation message, and optionally updates the workspace snapshot.
+   * `taskId` must be the session's active `RUNNING` task.
+   */
+  public async recordApprovalOutcome(
+    input: RecordApprovalOutcomeInput
+  ): Promise<RecordApprovalOutcomeResult> {
+    this.assertSnapshotSize(input.sessionId, input.workspaceSnapshot);
+    const ts = input.now ?? Date.now();
+
+    return this.db.transaction(async (tx) => {
+      const session = await this.lockSessionForUpdate(input.sessionId, tx);
+      if (!session || session.status === 'DESTROYED') {
+        throw new TaskStateTransitionError(
+          input.sessionId,
+          `Cannot record approval outcome: session "${input.sessionId}" is missing or destroyed.`,
+          { taskId: input.taskId }
+        );
+      }
+      if (session.activeTaskId !== input.taskId) {
+        throw new TaskStateTransitionError(
+          input.sessionId,
+          `Cannot record approval outcome: session "${input.sessionId}" is no longer bound to task "${input.taskId}".`,
+          { taskId: input.taskId }
+        );
+      }
+      const task = await this.tasks.findById(input.taskId, tx);
+      if (!task || task.sessionId !== input.sessionId || task.status !== 'RUNNING') {
+        throw new TaskStateTransitionError(
+          input.sessionId,
+          `Cannot record approval outcome: task "${input.taskId}" is not RUNNING in session "${input.sessionId}".`,
+          { taskId: input.taskId }
+        );
+      }
+
+      const approvalOutcome = await this.contextManager.applyApprovalOutcome({
+        sessionId: input.sessionId,
+        approval: input.approval,
+        decision: input.decision,
+        reason: input.reason,
+        execOutcome: input.execOutcome,
+        cwd: input.cwd ?? WORKSPACE_ROOT,
+        tx,
+      });
+
+      const message = await this.insertMessageStrict(
+        input.sessionId,
+        {
+          id: input.messageId,
+          role: approvalOutcome.messageRole,
+          content: approvalOutcome.displayContent,
+          parentId: input.parentMessageId,
+        },
+        ts,
+        tx
+      );
+
+      const snapshot = input.workspaceSnapshot
+        ? await this.snapshots.upsert(
+            {
+              sessionId: input.sessionId,
+              archiveBytes: input.workspaceSnapshot,
+              createdAt: ts,
+              updatedAt: ts,
+            },
+            tx
+          )
+        : null;
+
+      await this.sessions.touchUpdatedAt(input.sessionId, ts, tx);
+
+      return {
+        approvalOutcome,
+        message,
+        snapshot,
+      };
+    });
+  }
+}

@@ -1,0 +1,647 @@
+import { PGlite } from '@electric-sql/pglite';
+import { SessionManager as PiSessionManager } from '@earendil-works/pi-coding-agent';
+import { drizzle } from 'drizzle-orm/pglite';
+import { afterEach, describe, expect, it } from 'vitest';
+import { ApprovalToolCallPairingError, ContextManager } from './context-manager.js';
+import {
+  ContextEntryRepository,
+  Database,
+  MessageRepository,
+  SessionRepository,
+  SnapshotRepository,
+  TaskNodeRepository,
+  TaskRepository,
+  schema,
+  type ApprovalNodeInput,
+} from './storage/index.js';
+import {
+  MessageConflictError,
+  TaskCoordinator,
+  TaskStateTransitionError,
+  WorkspaceSnapshotSizeLimitError,
+} from './task-coordinator.js';
+
+const openPgliteInstances: PGlite[] = [];
+
+async function createTestHarness(options: { maxSnapshotBytes?: number } = {}) {
+  const pglite = new PGlite();
+  openPgliteInstances.push(pglite);
+  const drizzleDb = drizzle(pglite, { schema });
+  const db = new Database({ drizzleDb });
+  await db.init();
+
+  const sessions = new SessionRepository(db);
+  const tasks = new TaskRepository(db);
+  const taskNodes = new TaskNodeRepository(db);
+  const messages = new MessageRepository(db);
+  const contextEntries = new ContextEntryRepository(db);
+  const snapshots = new SnapshotRepository(db);
+  const contextManager = new ContextManager({
+    contextEntryRepo: contextEntries,
+    db,
+  });
+
+  const coordinator = new TaskCoordinator({
+    db,
+    sessions,
+    tasks,
+    taskNodes,
+    messages,
+    snapshots,
+    contextManager,
+    maxSnapshotBytes: options.maxSnapshotBytes,
+  });
+
+  return {
+    db,
+    sessions,
+    tasks,
+    taskNodes,
+    messages,
+    contextEntries,
+    snapshots,
+    contextManager,
+    coordinator,
+  };
+}
+
+function makeAssistantToolCallMessage(toolCallId: string, toolName: string, command: string) {
+  return {
+    role: 'assistant' as const,
+    content: [
+      {
+        type: 'toolCall' as const,
+        id: toolCallId,
+        name: toolName,
+        arguments: { command },
+      },
+    ],
+    api: 'openai-responses' as const,
+    provider: 'openai',
+    model: 'gpt-5',
+    usage: {
+      input: 10,
+      output: 5,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 15,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: 'toolUse' as const,
+    timestamp: 2000,
+  };
+}
+
+describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
+  afterEach(async () => {
+    while (openPgliteInstances.length > 0) {
+      const instance = openPgliteInstances.pop();
+      if (instance) {
+        await instance.close();
+      }
+    }
+  });
+
+  it('manages session lifecycle, sandbox CAS, and workspace snapshot size limit guard', async () => {
+    const { coordinator, snapshots } = await createTestHarness({ maxSnapshotBytes: 16 });
+
+    const created = await coordinator.createSession({
+      id: 'sess_life',
+      repoUrl: 'https://github.com/acme/repo',
+      now: 1000,
+    });
+    expect(created.status).toBe('CREATING');
+
+    const ready = await coordinator.markSessionReady('sess_life', 'ctr_1', 1100);
+    expect(ready?.status).toBe('READY');
+    expect(ready?.sandboxId).toBe('ctr_1');
+
+    // CAS mismatch rejected; matching expectedSandboxId succeeds
+    expect(await coordinator.detachSandbox('sess_life', 'ctr_wrong', 1200)).toBeNull();
+    expect((await coordinator.detachSandbox('sess_life', 'ctr_1', 1200))?.sandboxId).toBeNull();
+    expect((await coordinator.rebindSandbox('sess_life', 'ctr_2', null, 1300))?.sandboxId).toBe(
+      'ctr_2'
+    );
+
+    const saved = await coordinator.saveWorkspaceSnapshot('sess_life', Buffer.from('0123456789'), {
+      now: 1400,
+    });
+    expect(saved.sizeBytes).toBe(10);
+
+    await expect(
+      coordinator.saveWorkspaceSnapshot('sess_life', Buffer.alloc(17))
+    ).rejects.toThrow(WorkspaceSnapshotSizeLimitError);
+
+    // Destroying session rejects future snapshots
+    await coordinator.destroySession('sess_life', 'done', 1500);
+    expect(await snapshots.findBySessionId('sess_life')).toBeNull();
+    await expect(
+      coordinator.saveWorkspaceSnapshot('sess_life', Buffer.from('ok'))
+    ).rejects.toThrow(TaskStateTransitionError);
+  });
+
+  it('starts user turns atomically, handles session state guards, rolls back conflicts, and serializes concurrent races', async () => {
+    const { coordinator, sessions, tasks, taskNodes, messages, contextEntries } =
+      await createTestHarness();
+
+    expect(
+      await coordinator.startUserTurn({
+        sessionId: 'missing',
+        messageId: 'm0',
+        content: 'hello',
+      })
+    ).toEqual({ status: 'session_not_found' });
+
+    await coordinator.createSession({ id: 'sess_turn', now: 1000 });
+    const notReady = await coordinator.startUserTurn({
+      sessionId: 'sess_turn',
+      messageId: 'm0',
+      content: 'hello',
+    });
+    expect(notReady.status).toBe('session_not_ready');
+
+    await coordinator.markSessionReady('sess_turn', 'ctr_1', 1100);
+
+    // Pre-insert a message ID collision on another session to verify full rollback of activeTaskId claim
+    await coordinator.createSession({ id: 'sess_other', now: 1000 });
+    await messages.insertIgnoreConflict({
+      id: 'dup_msg',
+      sessionId: 'sess_other',
+      role: 'user',
+      content: 'existing',
+      createdAt: 1050,
+    });
+    await expect(
+      coordinator.startUserTurn({
+        sessionId: 'sess_turn',
+        messageId: 'dup_msg',
+        content: 'collide',
+      })
+    ).rejects.toThrow(MessageConflictError);
+    expect((await sessions.findById('sess_turn'))?.activeTaskId).toBeNull();
+    expect(await tasks.listBySession('sess_turn')).toEqual([]);
+
+    // Eager user Pi entry persisted inside startUserTurn
+    const piSm = PiSessionManager.inMemory('/workspace', { id: 'sess_turn' });
+    const userEntryId = piSm.appendMessage({
+      role: 'user',
+      content: 'Fix the test',
+      timestamp: 1200,
+    });
+    const userEntry = piSm.getEntry(userEntryId)!;
+
+    // Concurrent race: two callers try to start a turn simultaneously; exactly one wins
+    const [r1, r2] = await Promise.all([
+      coordinator.startUserTurn({
+        sessionId: 'sess_turn',
+        taskId: 'task_a',
+        turnNodeId: 'node_a',
+        messageId: 'msg_a',
+        content: 'Fix the test',
+        userContextEntry: userEntry,
+        now: 1200,
+      }),
+      coordinator.startUserTurn({
+        sessionId: 'sess_turn',
+        taskId: 'task_b',
+        turnNodeId: 'node_b',
+        messageId: 'msg_b',
+        content: 'Second concurrent message',
+        now: 1201,
+      }),
+    ]);
+
+    const started = [r1, r2].filter((r) => r.status === 'started');
+    const busy = [r1, r2].filter((r) => r.status === 'session_busy');
+    expect(started).toHaveLength(1);
+    expect(busy).toHaveLength(1);
+
+    if (started[0].status === 'started' && busy[0].status === 'session_busy') {
+      expect(busy[0].activeTaskId).toBe(started[0].task.id);
+      expect(started[0].task.status).toBe('RUNNING');
+      expect(started[0].turnNode.type).toBe('AGENT_TURN');
+      expect(started[0].turnNode.status).toBe('RUNNING');
+      expect(await taskNodes.listByTask(started[0].task.id)).toHaveLength(1);
+      if (started[0].task.id === 'task_a') {
+        expect(await contextEntries.listBySession('sess_turn')).toHaveLength(1);
+      }
+    }
+  });
+
+  it('commits completed turns atomically and rolls back all tables on guard failure', async () => {
+    const { coordinator, sessions, tasks, messages, contextEntries, snapshots } =
+      await createTestHarness();
+    await coordinator.createSession({ id: 'sess_done', now: 1000 });
+    await coordinator.markSessionReady('sess_done', 'ctr_1', 1100);
+
+    const piSm = PiSessionManager.inMemory('/workspace', { id: 'sess_done' });
+    const uId = piSm.appendMessage({ role: 'user', content: 'hi', timestamp: 1200 });
+    const started = await coordinator.startUserTurn({
+      sessionId: 'sess_done',
+      taskId: 'task_1',
+      turnNodeId: 'node_1',
+      messageId: 'msg_u1',
+      content: 'hi',
+      userContextEntry: piSm.getEntry(uId)!,
+      now: 1200,
+    });
+    expect(started.status).toBe('started');
+
+    piSm.appendMessage({
+      role: 'assistant',
+      content: [{ type: 'text', text: 'All tests pass.' }],
+      api: 'openai-responses',
+      provider: 'openai',
+      model: 'gpt-5',
+      usage: {
+        input: 10,
+        output: 5,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 15,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: 'stop',
+      timestamp: 1300,
+    });
+
+    // Wrong turnNodeId must fail and roll back assistant message, delta entries, and snapshot
+    await expect(
+      coordinator.commitTurnCompleted({
+        sessionId: 'sess_done',
+        taskId: 'task_1',
+        turnNodeId: 'wrong_node',
+        piDelta: { piSessionManager: piSm, committedEntryIds: [uId] },
+        message: { id: 'msg_a_rb', content: 'rolled back' },
+        workspaceSnapshot: Buffer.from('rolled-back-tar'),
+        now: 1300,
+      })
+    ).rejects.toThrow(TaskStateTransitionError);
+
+    expect(await contextEntries.listBySession('sess_done')).toHaveLength(1);
+    expect((await messages.listBySession('sess_done')).map((m) => m.id)).toEqual(['msg_u1']);
+    expect(await snapshots.findBySessionId('sess_done')).toBeNull();
+    expect((await sessions.findById('sess_done'))?.activeTaskId).toBe('task_1');
+
+    // Valid completion commits everything and frees activeTaskId for the next turn
+    const committed = await coordinator.commitTurnCompleted({
+      sessionId: 'sess_done',
+      taskId: 'task_1',
+      turnNodeId: 'node_1',
+      turnOutput: { summary: 'done' },
+      piDelta: { piSessionManager: piSm, committedEntryIds: [uId] },
+      message: { id: 'msg_a1', content: 'All tests pass.' },
+      workspaceSnapshot: Buffer.from('good-tar'),
+      now: 1400,
+    });
+
+    expect(committed.task.status).toBe('COMPLETED');
+    expect(committed.turnNode.status).toBe('SUCCEEDED');
+    expect(committed.session.activeTaskId).toBeNull();
+    expect(committed.message?.parentId).toBe('msg_u1');
+    expect(committed.snapshot?.archiveBytes.toString()).toBe('good-tar');
+    expect(committed.persistedContextEntries).toHaveLength(1);
+    expect(await contextEntries.listBySession('sess_done')).toHaveLength(2);
+    expect((await tasks.findById('task_1'))?.completedAt).toBe(1400);
+
+    // Next user turn can immediately start
+    const nextTurn = await coordinator.startUserTurn({
+      sessionId: 'sess_done',
+      messageId: 'msg_u2',
+      content: 'follow up',
+      now: 1500,
+    });
+    expect(nextTurn.status).toBe('started');
+    if (nextTurn.status === 'started') {
+      expect(nextTurn.userMessage.parentId).toBe('msg_a1');
+    }
+  });
+
+  it('transitions to WAITING on approval pause, refuses commitTurnFailed override, and handles genuine failures', async () => {
+    const { coordinator, sessions, tasks, taskNodes } = await createTestHarness();
+    await coordinator.createSession({ id: 'sess_wait', now: 1000 });
+    await coordinator.markSessionReady('sess_wait', 'ctr_1', 1100);
+
+    await coordinator.startUserTurn({
+      sessionId: 'sess_wait',
+      taskId: 'task_w',
+      turnNodeId: 'turn_1',
+      messageId: 'msg_w1',
+      content: 'Push branch',
+      now: 1200,
+    });
+
+    const approvalInput: ApprovalNodeInput = {
+      toolCallId: 'tc_push',
+      toolName: 'bash',
+      toolArgs: { command: 'git push origin main' },
+      commandOrArgs: 'git push origin main',
+      riskLevel: 'HIGH',
+      ruleId: 'bash_git_push',
+      reason: 'Pushing commits requires approval.',
+    };
+
+    const paused = await coordinator.commitTurnWaiting({
+      sessionId: 'sess_wait',
+      taskId: 'task_w',
+      turnNodeId: 'turn_1',
+      waitingNode: {
+        id: 'appr_1',
+        type: 'APPROVAL',
+        input: { ...approvalInput },
+      },
+      workspaceSnapshot: Buffer.from('paused-workspace'),
+      now: 1300,
+    });
+
+    expect(paused.task.status).toBe('WAITING');
+    expect(paused.task.currentNodeId).toBe('appr_1');
+    expect(paused.waitingNode.status).toBe('WAITING');
+    expect((await sessions.findById('sess_wait'))?.activeTaskId).toBe('task_w');
+
+    // Session remains busy while task is WAITING
+    const blockedSend = await coordinator.startUserTurn({
+      sessionId: 'sess_wait',
+      messageId: 'msg_blocked',
+      content: 'another prompt',
+      now: 1350,
+    });
+    expect(blockedSend.status).toBe('session_busy');
+
+    // A catch handler attempting commitTurnFailed after WAITING must NOT overwrite WAITING -> FAILED
+    await expect(
+      coordinator.commitTurnFailed({
+        sessionId: 'sess_wait',
+        taskId: 'task_w',
+        turnNodeId: 'turn_1',
+        errorMessage: 'late stream error',
+        now: 1400,
+      })
+    ).rejects.toThrow(TaskStateTransitionError);
+
+    expect((await tasks.findById('task_w'))?.status).toBe('WAITING');
+    expect((await taskNodes.findById('appr_1'))?.status).toBe('WAITING');
+
+    // Separate session tests genuine RUNNING -> FAILED release
+    await coordinator.createSession({ id: 'sess_fail', now: 1000 });
+    await coordinator.markSessionReady('sess_fail', 'ctr_2', 1100);
+    await coordinator.startUserTurn({
+      sessionId: 'sess_fail',
+      taskId: 'task_f',
+      turnNodeId: 'turn_f',
+      messageId: 'msg_f1',
+      content: 'trigger crash',
+      now: 1200,
+    });
+
+    const failed = await coordinator.commitTurnFailed({
+      sessionId: 'sess_fail',
+      taskId: 'task_f',
+      turnNodeId: 'turn_f',
+      errorMessage: 'LLM API 500',
+      now: 1300,
+    });
+    expect(failed.task.status).toBe('FAILED');
+    expect(failed.task.errorMessage).toBe('LLM API 500');
+    expect(failed.turnNode.status).toBe('FAILED');
+    expect(failed.session.activeTaskId).toBeNull();
+  });
+
+  it('claims waiting nodes atomically under concurrency and records paired approval outcomes with rollback safety', async () => {
+    const { coordinator, contextManager, sessions, tasks, messages, snapshots } =
+      await createTestHarness();
+    await coordinator.createSession({ id: 'sess_apr', now: 1000 });
+    await coordinator.markSessionReady('sess_apr', 'ctr_1', 1100);
+
+    // Seed Pi context with user + assistant(toolCall) + WAITING_APPROVAL placeholder toolResult
+    const piSm = PiSessionManager.inMemory('/workspace', { id: 'sess_apr' });
+    const uId = piSm.appendMessage({ role: 'user', content: 'push changes', timestamp: 1200 });
+    await coordinator.startUserTurn({
+      sessionId: 'sess_apr',
+      taskId: 'task_apr',
+      turnNodeId: 'turn_apr_1',
+      messageId: 'msg_apr_u1',
+      content: 'push changes',
+      userContextEntry: piSm.getEntry(uId)!,
+      now: 1200,
+    });
+
+    piSm.appendMessage(makeAssistantToolCallMessage('tc_push_1', 'bash', 'git push origin main'));
+    piSm.appendMessage({
+      role: 'toolResult',
+      toolCallId: 'tc_push_1',
+      toolName: 'bash',
+      content: [{ type: 'text', text: 'WAITING_APPROVAL:appr_node_1:Requires human approval.' }],
+      isError: true,
+      timestamp: 1250,
+    });
+
+    const approvalInput: ApprovalNodeInput = {
+      toolCallId: 'tc_push_1',
+      toolName: 'bash',
+      toolArgs: { command: 'git push origin main' },
+      commandOrArgs: 'git push origin main',
+      riskLevel: 'HIGH',
+      ruleId: 'bash_git_push',
+      reason: 'Pushing commits requires approval.',
+    };
+
+    await coordinator.commitTurnWaiting({
+      sessionId: 'sess_apr',
+      taskId: 'task_apr',
+      turnNodeId: 'turn_apr_1',
+      piDelta: { piSessionManager: piSm, committedEntryIds: [uId] },
+      waitingNode: {
+        id: 'appr_node_1',
+        type: 'APPROVAL',
+        input: { ...approvalInput },
+      },
+      now: 1300,
+    });
+
+    // Not found & not waiting checks
+    expect(
+      await coordinator.claimWaitingNode({
+        sessionId: 'sess_apr',
+        nodeId: 'missing_node',
+        outcome: 'SUCCEEDED',
+        mode: 'resume',
+      })
+    ).toEqual({ status: 'not_found' });
+
+    // Concurrent claim race: exactly one caller wins, the other gets already_resolved
+    const [claim1, claim2] = await Promise.all([
+      coordinator.claimWaitingNode({
+        sessionId: 'sess_apr',
+        nodeId: 'appr_node_1',
+        outcome: 'SUCCEEDED',
+        output: { decision: 'APPROVE', decisionReason: 'LGTM' },
+        reason: 'LGTM',
+        mode: 'resume',
+        nextTurnNodeId: 'turn_apr_2',
+        now: 1400,
+      }),
+      coordinator.claimWaitingNode({
+        sessionId: 'sess_apr',
+        nodeId: 'appr_node_1',
+        outcome: 'REJECTED',
+        output: { decision: 'REJECT', decisionReason: 'No' },
+        reason: 'No',
+        mode: 'resume',
+        nextTurnNodeId: 'turn_apr_2_dup',
+        now: 1401,
+      }),
+    ]);
+
+    const winners = [claim1, claim2].filter((r) => r.status === 'claimed');
+    const losers = [claim1, claim2].filter((r) => r.status === 'already_resolved');
+    expect(winners).toHaveLength(1);
+    expect(losers).toHaveLength(1);
+    if (winners[0].status === 'claimed') {
+      expect(winners[0].task.status).toBe('RUNNING');
+      expect(winners[0].task.currentNodeId).toBe(winners[0].nextTurnNode.id);
+      expect(winners[0].nextTurnNode.parentNodeId).toBe('appr_node_1');
+    }
+
+    // Pairing failure rolls back message & snapshot cleanly
+    await expect(
+      coordinator.recordApprovalOutcome({
+        sessionId: 'sess_apr',
+        taskId: 'task_apr',
+        approval: {
+          toolCallId: 'tc_nonexistent',
+          toolName: 'bash',
+          commandOrArgs: 'git push',
+        },
+        decision: 'APPROVE',
+        execOutcome: { isError: false, output: 'pushed' },
+        messageId: 'msg_bad_pair',
+        workspaceSnapshot: Buffer.from('bad-pair-snap'),
+        now: 1500,
+      })
+    ).rejects.toThrow(ApprovalToolCallPairingError);
+    expect(await messages.findById('msg_bad_pair')).toBeNull();
+    expect(await snapshots.findBySessionId('sess_apr')).toBeNull();
+
+    // Valid approval outcome pairs toolResult, appends display message, and saves snapshot atomically
+    const recorded = await coordinator.recordApprovalOutcome({
+      sessionId: 'sess_apr',
+      taskId: 'task_apr',
+      approval: {
+        toolCallId: 'tc_push_1',
+        toolName: 'bash',
+        commandOrArgs: 'git push origin main',
+      },
+      decision: 'APPROVE',
+      reason: 'LGTM',
+      execOutcome: { isError: false, output: 'Everything up-to-date' },
+      messageId: 'msg_apr_outcome',
+      workspaceSnapshot: Buffer.from('post-push-snap'),
+      now: 1600,
+    });
+
+    expect(recorded.message.role).toBe('system');
+    expect(recorded.message.parentId).toBe('msg_apr_u1');
+    expect(recorded.snapshot?.archiveBytes.toString()).toBe('post-push-snap');
+
+    // Re-hydrating Pi session confirms toolCall -> real toolResult (isError=false)
+    const hydrated = await contextManager.hydratePiSession('sess_apr');
+    const projected = hydrated.sessionManager.buildSessionContext().messages;
+    const toolResultMsg = projected.find((m) => m.role === 'toolResult');
+    expect(toolResultMsg).toBeDefined();
+    if (toolResultMsg && toolResultMsg.role === 'toolResult') {
+      expect(toolResultMsg.toolCallId).toBe('tc_push_1');
+      expect(toolResultMsg.isError).toBe(false);
+    }
+
+    // Cancel mode on a waiting node cancels the task and releases activeTaskId
+    await coordinator.createSession({ id: 'sess_cb', now: 1000 });
+    await coordinator.markSessionReady('sess_cb', 'ctr_cb', 1100);
+    await coordinator.startUserTurn({
+      sessionId: 'sess_cb',
+      taskId: 'task_cb',
+      turnNodeId: 'turn_cb',
+      messageId: 'msg_cb1',
+      content: 'run tests',
+      now: 1200,
+    });
+    await coordinator.commitTurnWaiting({
+      sessionId: 'sess_cb',
+      taskId: 'task_cb',
+      turnNodeId: 'turn_cb',
+      waitingNode: {
+        id: 'cb_1',
+        type: 'CIRCUIT_BREAKER',
+        input: { consecutiveFailures: 5, maxConsecutiveFailures: 5, command: 'pytest', output: 'fail' },
+      },
+      now: 1300,
+    });
+
+    const cancelled = await coordinator.claimWaitingNode({
+      sessionId: 'sess_cb',
+      nodeId: 'cb_1',
+      outcome: 'CANCELLED',
+      output: { action: 'ABORT' },
+      reason: 'User aborted after circuit breaker',
+      mode: 'cancel',
+      now: 1400,
+    });
+    expect(cancelled.status).toBe('cancelled');
+    if (cancelled.status === 'cancelled') {
+      expect(cancelled.task.status).toBe('CANCELLED');
+      expect(cancelled.session.activeTaskId).toBeNull();
+    }
+    expect((await sessions.findById('sess_cb'))?.activeTaskId).toBeNull();
+    expect((await tasks.findById('task_cb'))?.status).toBe('CANCELLED');
+  });
+
+  it('destroys a session atomically by cancelling active tasks/nodes and deleting snapshots idempotently', async () => {
+    const { coordinator, sessions, tasks, taskNodes, snapshots } = await createTestHarness();
+    await coordinator.createSession({ id: 'sess_del', now: 1000 });
+    await coordinator.markSessionReady('sess_del', 'ctr_del', 1100);
+    await coordinator.startUserTurn({
+      sessionId: 'sess_del',
+      taskId: 'task_del',
+      turnNodeId: 'turn_del',
+      messageId: 'msg_del',
+      content: 'work',
+      now: 1200,
+    });
+    await coordinator.commitTurnWaiting({
+      sessionId: 'sess_del',
+      taskId: 'task_del',
+      turnNodeId: 'turn_del',
+      waitingNode: {
+        id: 'appr_del',
+        type: 'APPROVAL',
+        input: {
+          toolCallId: 'tc_d',
+          toolName: 'bash',
+          toolArgs: {},
+          commandOrArgs: 'rm -rf x',
+          riskLevel: 'HIGH',
+          ruleId: 'bash_destructive_rm',
+          reason: 'destructive',
+        },
+      },
+      workspaceSnapshot: Buffer.from('to-delete'),
+      now: 1300,
+    });
+
+    const destroyed = await coordinator.destroySession('sess_del', 'User closed session', 1400);
+    expect(destroyed).not.toBeNull();
+    expect(destroyed!.session.status).toBe('DESTROYED');
+    expect(destroyed!.session.sandboxId).toBeNull();
+    expect(destroyed!.session.activeTaskId).toBeNull();
+    expect(destroyed!.cancelledTask?.status).toBe('CANCELLED');
+    expect(destroyed!.cancelledNodes.map((n) => n.id)).toEqual(['appr_del']);
+
+    expect((await sessions.findById('sess_del'))?.status).toBe('DESTROYED');
+    expect((await tasks.findById('task_del'))?.status).toBe('CANCELLED');
+    expect((await taskNodes.findById('appr_del'))?.status).toBe('CANCELLED');
+    expect(await snapshots.findBySessionId('sess_del')).toBeNull();
+
+    // Idempotent second destroy returns null
+    expect(await coordinator.destroySession('sess_del', 'again', 1500)).toBeNull();
+  });
+});
