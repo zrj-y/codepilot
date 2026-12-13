@@ -577,21 +577,21 @@ export class HardenedDockerSandbox {
    */
   public async listFiles(subDir = '.'): Promise<SandboxFileEntry[]> {
     const targetDir = resolveWorkspacePath(subDir);
-    const script = [
-      'python3 -c',
-      `"import os, json`,
-      `root = ${JSON.stringify(targetDir)}`,
-      `out = []`,
-      `for dp, dn, fn in os.walk(root):`,
-      `    dn[:] = sorted([d for d in dn if d not in ('.git', 'node_modules', '__pycache__', '.pytest_cache', '.venv')])`,
-      `    for f in sorted(fn):`,
-      `        p = os.path.join(dp, f)`,
-      `        rel = os.path.relpath(p, '/workspace').replace('\\\\\\\\', '/')`,
-      `        out.append({'path': rel, 'size': os.path.getsize(p)})`,
-      `print(json.dumps(out))"`,
-    ].join(' ');
+    const pyScript = [
+      'import os, sys, json',
+      'root = sys.argv[1]',
+      'out = []',
+      'for dp, dn, fn in os.walk(root):',
+      "    dn[:] = sorted([d for d in dn if d not in ('.git', 'node_modules', '__pycache__', '.pytest_cache', '.venv')])",
+      '    for f in sorted(fn):',
+      '        p = os.path.join(dp, f)',
+      "        rel = os.path.relpath(p, '/workspace').replace('\\\\', '/')",
+      "        out.append({'path': rel, 'size': os.path.getsize(p)})",
+      'print(json.dumps(out))',
+    ].join('\n');
 
-    const res = await this.exec(script);
+    const quotePosix = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
+    const res = await this.exec(`python3 -c ${quotePosix(pyScript)} ${quotePosix(targetDir)}`);
     if (res.exitCode !== 0) {
       throw new Error(`Failed to list sandbox files: ${res.stderr || res.stdout}`);
     }

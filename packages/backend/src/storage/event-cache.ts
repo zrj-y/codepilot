@@ -99,6 +99,7 @@ export class EventCacheStore {
   private ownsSubClient = false;
 
   private readonly channelListeners = new Map<string, Set<SessionEventListener>>();
+  private readonly subscribingChannels = new Map<string, Promise<void>>();
   private messageHandler: ((channel: string, message: string) => void) | null = null;
 
   constructor(options: EventCacheOptions = {}) {
@@ -171,10 +172,6 @@ export class EventCacheStore {
    * Alerts and throws fatally if Redis is unconfigured or unreachable.
    */
   public async init(): Promise<void> {
-    if (this.cmdClient && this.subClient) {
-      return;
-    }
-
     if (!this.injectedCmdClient && !this.redisUrl) {
       const msg = '[ALERT][Redis] REDIS_URL is required and cannot be empty.';
       this.onAlert(msg);
@@ -361,7 +358,34 @@ export class EventCacheStore {
     set.add(listener);
 
     if (isFirstLocalListener) {
-      await sub.subscribe(channel);
+      const subPromise = Promise.resolve(sub.subscribe(channel)).then(() => undefined);
+      this.subscribingChannels.set(channel, subPromise);
+      try {
+        await subPromise;
+      } catch (err) {
+        set.delete(listener);
+        if (set.size === 0) {
+          this.channelListeners.delete(channel);
+        }
+        throw err;
+      } finally {
+        if (this.subscribingChannels.get(channel) === subPromise) {
+          this.subscribingChannels.delete(channel);
+        }
+      }
+    } else {
+      const inFlight = this.subscribingChannels.get(channel);
+      if (inFlight) {
+        try {
+          await inFlight;
+        } catch (err) {
+          set.delete(listener);
+          if (set.size === 0) {
+            this.channelListeners.delete(channel);
+          }
+          throw err;
+        }
+      }
     }
 
     let unsubscribed = false;
@@ -424,8 +448,9 @@ export class EventCacheStore {
         buffered.push(ev);
         return;
       }
-      queue = queue.then(() => deliver(ev));
-      return queue;
+      const run = queue.then(() => deliver(ev));
+      queue = run.catch(() => {});
+      return run;
     });
 
     try {
@@ -437,12 +462,13 @@ export class EventCacheStore {
         }
       }
 
-      catchingUp = false;
-      buffered.sort((a, b) => a.eventId - b.eventId);
-      for (const item of buffered) {
-        await deliver(item);
+      while (buffered.length > 0) {
+        const batch = buffered.splice(0, buffered.length).sort((a, b) => a.eventId - b.eventId);
+        for (const item of batch) {
+          await deliver(item);
+        }
       }
-      buffered.length = 0;
+      catchingUp = false;
     } catch (err) {
       await unsubscribe();
       throw err;
@@ -474,6 +500,7 @@ export class EventCacheStore {
 
   public async close(): Promise<void> {
     this.channelListeners.clear();
+    this.subscribingChannels.clear();
 
     const cmd = this.cmdClient;
     const sub = this.subClient;

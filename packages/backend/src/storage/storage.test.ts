@@ -1,198 +1,41 @@
+import { EventEmitter } from 'node:events';
+import { PGlite } from '@electric-sql/pglite';
+import { drizzle } from 'drizzle-orm/pglite';
+import { Pool } from 'pg';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  MAX_WORKSPACE_SNAPSHOT_BYTES,
-  PostgresSessionStore,
-  type PgPoolLike,
-  type PgQueryResult,
-} from './postgres-store.js';
-import {
+  ContextEntryRepository,
+  Database,
   EventCacheStore,
+  MessageRepository,
+  SessionRepository,
+  SnapshotRepository,
+  TaskNodeRepository,
+  TaskRepository,
+  schema,
+  type DrizzleDb,
   type RedisCommandClientLike,
   type RedisSubscriberClientLike,
-} from './event-cache.js';
+} from './index.js';
 
-function createInProcessPgPool(): PgPoolLike {
-  const sessions = new Map<string, Record<string, unknown>>();
-  const messages = new Map<string, Record<string, unknown>>();
-  const approvals = new Map<string, Record<string, unknown>>();
-  const snapshots = new Map<string, Record<string, unknown>>();
+const openPgliteInstances: PGlite[] = [];
+
+async function createTestDatabase() {
+  const pglite = new PGlite();
+  openPgliteInstances.push(pglite);
+  const drizzleDb = drizzle(pglite, { schema });
+  const db = new Database({ drizzleDb });
+  await db.init();
 
   return {
-    query: vi.fn(async <TRow = Record<string, unknown>>(text: string, values: unknown[] = []) => {
-      const sql = text.replace(/\s+/g, ' ').trim();
-
-      if (sql === 'SELECT 1' || sql.startsWith('CREATE TABLE IF NOT EXISTS')) {
-        return { rows: [], rowCount: 0 } as PgQueryResult<TRow>;
-      }
-
-      if (sql.startsWith('INSERT INTO sessions')) {
-        const [id, sandboxId, status, repoUrl, createdAt, updatedAt] = values;
-        sessions.set(String(id), {
-          id,
-          sandbox_id: sandboxId,
-          status,
-          repo_url: repoUrl,
-          created_at: String(createdAt),
-          updated_at: String(updatedAt),
-        });
-        return { rows: [], rowCount: 1 } as PgQueryResult<TRow>;
-      }
-
-      if (sql === 'SELECT * FROM sessions WHERE id = $1') {
-        const row = sessions.get(String(values[0]));
-        return { rows: row ? [row] : [], rowCount: row ? 1 : 0 } as PgQueryResult<TRow>;
-      }
-
-      if (sql.startsWith('SELECT * FROM sessions ORDER BY updated_at DESC')) {
-        const limit = Number(values[0] ?? 50);
-        const rows = Array.from(sessions.values())
-          .sort(
-            (a, b) =>
-              Number(b.updated_at) - Number(a.updated_at) ||
-              Number(b.created_at) - Number(a.created_at)
-          )
-          .slice(0, limit);
-        return { rows, rowCount: rows.length } as PgQueryResult<TRow>;
-      }
-
-      if (sql.startsWith('UPDATE sessions SET sandbox_id = $1')) {
-        const [sandboxId, status, updatedAt, id] = values;
-        const existing = sessions.get(String(id));
-        if (!existing) return { rows: [], rowCount: 0 } as PgQueryResult<TRow>;
-        const next = {
-          ...existing,
-          sandbox_id: sandboxId,
-          status,
-          updated_at: String(updatedAt),
-        };
-        sessions.set(String(id), next);
-        return { rows: [next], rowCount: 1 } as PgQueryResult<TRow>;
-      }
-
-      if (sql.startsWith('INSERT INTO messages')) {
-        const [id, sessionId, parentId, role, content, createdAt] = values;
-        messages.set(String(id), {
-          id,
-          session_id: sessionId,
-          parent_id: parentId,
-          role,
-          content,
-          created_at: String(createdAt),
-        });
-        return { rows: [], rowCount: 1 } as PgQueryResult<TRow>;
-      }
-
-      if (sql.startsWith('UPDATE sessions SET updated_at = $1 WHERE id = $2')) {
-        const [updatedAt, id] = values;
-        const existing = sessions.get(String(id));
-        if (existing) {
-          existing.updated_at = String(updatedAt);
-        }
-        return { rows: [], rowCount: existing ? 1 : 0 } as PgQueryResult<TRow>;
-      }
-
-      if (sql.startsWith('SELECT * FROM messages WHERE session_id = $1')) {
-        const sessionId = String(values[0]);
-        const rows = Array.from(messages.values())
-          .filter((m) => m.session_id === sessionId)
-          .sort(
-            (a, b) =>
-              Number(a.created_at) - Number(b.created_at) || String(a.id).localeCompare(String(b.id))
-          );
-        return { rows, rowCount: rows.length } as PgQueryResult<TRow>;
-      }
-
-      if (sql.startsWith('INSERT INTO approvals')) {
-        const [
-          approvalId,
-          sessionId,
-          toolCallId,
-          toolName,
-          toolArgsJson,
-          commandOrArgs,
-          riskLevel,
-          reason,
-          createdAt,
-        ] = values;
-        approvals.set(String(approvalId), {
-          approval_id: approvalId,
-          session_id: sessionId,
-          tool_call_id: toolCallId,
-          tool_name: toolName,
-          tool_args: JSON.parse(String(toolArgsJson)),
-          command_or_args: commandOrArgs,
-          risk_level: riskLevel,
-          reason,
-          status: 'PENDING',
-          decision_reason: null,
-          created_at: String(createdAt),
-          resolved_at: null,
-        });
-        return { rows: [], rowCount: 1 } as PgQueryResult<TRow>;
-      }
-
-      if (sql === 'SELECT * FROM approvals WHERE approval_id = $1') {
-        const row = approvals.get(String(values[0]));
-        return { rows: row ? [row] : [], rowCount: row ? 1 : 0 } as PgQueryResult<TRow>;
-      }
-
-      if (sql.startsWith('UPDATE approvals SET status = $1')) {
-        const [status, decisionReason, resolvedAt, approvalId] = values;
-        const existing = approvals.get(String(approvalId));
-        if (!existing || existing.status !== 'PENDING') {
-          return { rows: [], rowCount: 0 } as PgQueryResult<TRow>;
-        }
-        const next = {
-          ...existing,
-          status,
-          decision_reason: decisionReason,
-          resolved_at: String(resolvedAt),
-        };
-        approvals.set(String(approvalId), next);
-        return { rows: [next], rowCount: 1 } as PgQueryResult<TRow>;
-      }
-
-      if (sql.startsWith('SELECT * FROM approvals WHERE session_id = $1 AND status = \'PENDING\'')) {
-        const sessionId = String(values[0]);
-        const rows = Array.from(approvals.values()).filter(
-          (a) => a.session_id === sessionId && a.status === 'PENDING'
-        );
-        return { rows, rowCount: rows.length } as PgQueryResult<TRow>;
-      }
-
-      if (sql.startsWith('SELECT * FROM approvals WHERE session_id = $1')) {
-        const sessionId = String(values[0]);
-        const rows = Array.from(approvals.values()).filter((a) => a.session_id === sessionId);
-        return { rows, rowCount: rows.length } as PgQueryResult<TRow>;
-      }
-
-      if (sql.startsWith('INSERT INTO workspace_snapshots')) {
-        const [sessionId, archiveBytes, sizeBytes, createdAt, updatedAt] = values;
-        const prev = snapshots.get(String(sessionId));
-        const row = {
-          session_id: sessionId,
-          archive_bytes: archiveBytes,
-          size_bytes: sizeBytes,
-          created_at: prev ? prev.created_at : String(createdAt),
-          updated_at: String(updatedAt),
-        };
-        snapshots.set(String(sessionId), row);
-        return { rows: [row], rowCount: 1 } as PgQueryResult<TRow>;
-      }
-
-      if (sql === 'SELECT * FROM workspace_snapshots WHERE session_id = $1') {
-        const row = snapshots.get(String(values[0]));
-        return { rows: row ? [row] : [], rowCount: row ? 1 : 0 } as PgQueryResult<TRow>;
-      }
-
-      if (sql === 'DELETE FROM workspace_snapshots WHERE session_id = $1') {
-        const existed = snapshots.delete(String(values[0]));
-        return { rows: [], rowCount: existed ? 1 : 0 } as PgQueryResult<TRow>;
-      }
-
-      throw new Error(`Unexpected SQL in test mock: ${sql}`);
-    }),
-    end: vi.fn(async () => {}),
+    pglite,
+    db,
+    sessions: new SessionRepository(db),
+    tasks: new TaskRepository(db),
+    taskNodes: new TaskNodeRepository(db),
+    messages: new MessageRepository(db),
+    contextEntries: new ContextEntryRepository(db),
+    snapshots: new SnapshotRepository(db),
   };
 }
 
@@ -311,117 +154,680 @@ function createInProcessRedisBus(): {
   return { cmdClient, subClient, subscribedChannels };
 }
 
-describe('PostgresSessionStore', () => {
-  it('persists sessions, tree messages, atomic durable approvals, and workspace BYTEA snapshots', async () => {
-    const pool = createInProcessPgPool();
-    const store = new PostgresSessionStore({ pool });
-    await store.init();
-
-    const s1 = await store.createSession({
-      id: 'sess_1',
-      repoUrl: 'https://github.com/acme/demo',
-      now: 1000,
-    });
-    expect(s1.status).toBe('CREATING');
-
-    const updated = await store.updateSession('sess_1', {
-      sandboxId: 'ctr_123',
-      status: 'READY',
-      now: 1500,
-    });
-    expect(updated?.sandboxId).toBe('ctr_123');
-    expect(await store.getSession('missing')).toBeNull();
-
-    await store.createSession({ id: 'sess_2', status: 'RUNNING', now: 2000 });
-    expect((await store.listSessions()).map((s) => s.id)).toEqual(['sess_2', 'sess_1']);
-
-    const m1 = await store.appendMessage({
-      id: 'msg_1',
-      sessionId: 'sess_1',
-      role: 'user',
-      content: 'Fix pytest',
-      now: 2100,
-    });
-    const m2 = await store.appendMessage({
-      id: 'msg_2',
-      sessionId: 'sess_1',
-      parentId: m1.id,
-      role: 'assistant',
-      content: 'Fixed bug',
-      now: 2200,
-    });
-    expect(m2.parentId).toBe('msg_1');
-    expect((await store.listMessages('sess_1')).map((m) => m.id)).toEqual(['msg_1', 'msg_2']);
-
-    // Durable approval lifecycle & atomic claim
-    const req = await store.recordApprovalRequest({
-      approvalId: 'appr_1',
-      sessionId: 'sess_1',
-      toolCallId: 'tc_99',
-      toolName: 'mcp__github__create_pull_request',
-      toolArgs: { title: 'Fix bug', head: 'fix', base: 'main' },
-      commandOrArgs: '{"title":"Fix bug"}',
-      riskLevel: 'HIGH',
-      reason: 'PR creation requires approval',
-      now: 2300,
-    });
-    expect(req.status).toBe('PENDING');
-    expect(await store.listPendingApprovals('sess_1')).toHaveLength(1);
-
-    const claim1 = await store.claimApprovalDecision('appr_1', 'APPROVE', 'LGTM', 2400);
-    expect(claim1.claimed).toBe(true);
-    if (claim1.claimed) {
-      expect(claim1.record.toolCallId).toBe('tc_99');
-      expect(claim1.record.toolArgs).toEqual({ title: 'Fix bug', head: 'fix', base: 'main' });
-      expect(claim1.record.status).toBe('APPROVE');
+describe('PostgreSQL Drizzle Storage (PGlite)', () => {
+  afterEach(async () => {
+    while (openPgliteInstances.length > 0) {
+      const instance = openPgliteInstances.pop();
+      if (instance) {
+        await instance.close();
+      }
     }
-
-    // Second concurrent claim must fail atomically
-    const claim2 = await store.claimApprovalDecision('appr_1', 'REJECT', 'Too late', 2500);
-    expect(claim2.claimed).toBe(false);
-    if (!claim2.claimed) {
-      expect(claim2.existing?.status).toBe('APPROVE');
-    }
-    expect(await store.listPendingApprovals('sess_1')).toHaveLength(0);
-
-    // Workspace BYTEA snapshot upsert & max size guard
-    const tarBuf = Buffer.from('mock-tar-archive-bytes');
-    const savedSnap = await store.saveWorkspaceSnapshot('sess_1', tarBuf, 2600);
-    expect(savedSnap.sizeBytes).toBe(tarBuf.length);
-    const loadedSnap = await store.getWorkspaceSnapshot('sess_1');
-    expect(loadedSnap?.archiveBytes.equals(tarBuf)).toBe(true);
-
-    const oversized = Buffer.alloc(MAX_WORKSPACE_SNAPSHOT_BYTES + 1);
-    await expect(store.saveWorkspaceSnapshot('sess_1', oversized)).rejects.toThrow(/exceeds limit/);
-
-    await store.deleteWorkspaceSnapshot('sess_1');
-    expect(await store.getWorkspaceSnapshot('sess_1')).toBeNull();
-
-    await store.close();
   });
 
-  it('alerts and fails fatally on startup when DATABASE_URL is empty or SELECT 1 fails', async () => {
+  it('alerts and fails fatally on startup when DATABASE_URL is empty or probe fails', async () => {
     const emptyAlerts: string[] = [];
-    const emptyStore = new PostgresSessionStore({
+    const emptyDb = new Database({
       databaseUrl: '',
       onAlert: (m) => emptyAlerts.push(m),
     });
-    await expect(emptyStore.init()).rejects.toThrow(/FATAL: DATABASE_URL is required/);
+    await expect(emptyDb.init()).rejects.toThrow(/FATAL: DATABASE_URL is required/);
     expect(emptyAlerts[0]).toContain('[ALERT][PostgreSQL]');
 
     const failAlerts: string[] = [];
-    const failingPool: PgPoolLike = {
-      query: vi.fn(async () => {
+    const failingDrizzleDb = {
+      execute: vi.fn(async () => {
         throw new Error('ECONNREFUSED');
       }),
-      end: vi.fn(async () => {}),
-    };
-    const failStore = new PostgresSessionStore({
-      pool: failingPool,
+    } as unknown as DrizzleDb;
+    const failDb = new Database({
+      drizzleDb: failingDrizzleDb,
       onAlert: (m) => failAlerts.push(m),
     });
-    await expect(failStore.init()).rejects.toThrow(/FATAL: Failed to initialize PostgreSQL/);
+    await expect(failDb.init()).rejects.toThrow(/FATAL: Failed to initialize PostgreSQL/);
     expect(failAlerts[0]).toContain('[ALERT][PostgreSQL]');
+  });
+
+  it('attaches an error listener on owned pg.Pool to forward idle connection errors to onAlert without crashing', async () => {
+    const alerts: Array<{ message: string; error?: unknown }> = [];
+    let capturedPool: Pool | undefined;
+    const origOn = Pool.prototype.on;
+    const onSpy = vi.spyOn(Pool.prototype, 'on').mockImplementation(function (
+      this: Pool,
+      event: string | symbol,
+      listener: (...args: any[]) => void
+    ) {
+      if (event === 'error') {
+        capturedPool = this;
+      }
+      return origOn.call(this, event as any, listener);
+    });
+
+    try {
+      const db = new Database({
+        databaseUrl: 'postgres://127.0.0.1:1/codepilot',
+        connectionTimeoutMs: 50,
+        onAlert: (message, error) => alerts.push({ message, error }),
+      });
+
+      await expect(db.init()).rejects.toThrow(/FATAL: Failed to initialize PostgreSQL/);
+      expect(capturedPool).toBeDefined();
+
+      const idleErr = new Error('terminating connection due to administrator command');
+      expect(() => capturedPool!.emit('error', idleErr)).not.toThrow();
+      expect(
+        alerts.some(
+          (a) =>
+            a.message.includes('Unexpected error on idle pool client') && a.error === idleErr
+        )
+      ).toBe(true);
+    } finally {
+      onSpy.mockRestore();
+    }
+  });
+
+  it('attaches and detaches error listener on externally provided pg.Pool', async () => {
+    const alerts: Array<{ message: string; error?: unknown }> = [];
+    const externalPool = new EventEmitter() as EventEmitter & {
+      query: ReturnType<typeof vi.fn>;
+      end: ReturnType<typeof vi.fn>;
+    };
+    externalPool.query = vi.fn(async () => ({ rows: [], rowCount: 0 }));
+    externalPool.end = vi.fn(async () => {});
+
+    const db = new Database({
+      pool: externalPool as unknown as Pool,
+      onAlert: (message, error) => alerts.push({ message, error }),
+    });
+
+    await db.init();
+    expect(externalPool.listenerCount('error')).toBe(1);
+
+    const extErr = new Error('external pool idle disconnect');
+    expect(() => externalPool.emit('error', extErr)).not.toThrow();
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].error).toBe(extErr);
+
+    await db.close();
+    expect(externalPool.listenerCount('error')).toBe(0);
+    expect(externalPool.end).not.toHaveBeenCalled();
+
+    // Also verifies listener is detached if init() fails on external pool
+    const failingPool = new EventEmitter() as EventEmitter & {
+      query: ReturnType<typeof vi.fn>;
+      end: ReturnType<typeof vi.fn>;
+    };
+    failingPool.query = vi.fn(async () => {
+      throw new Error('probe failed');
+    });
+    failingPool.end = vi.fn(async () => {});
+
+    const failDb = new Database({
+      pool: failingPool as unknown as Pool,
+      onAlert: () => {},
+    });
+    await expect(failDb.init()).rejects.toThrow(/FATAL: Failed to initialize PostgreSQL/);
+    expect(failingPool.listenerCount('error')).toBe(0);
+    expect(failingPool.end).not.toHaveBeenCalled();
+  });
+
+  it('enforces pure session resource lifecycle, activeTaskId CAS, sandbox CAS, and terminal DESTROYED lock', async () => {
+    const { sessions } = await createTestDatabase();
+
+    const s1 = await sessions.insert({
+      id: 'sess_1',
+      repoUrl: 'https://github.com/acme/demo',
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    expect(s1.status).toBe('CREATING');
+    expect(s1.sandboxId).toBeNull();
+    expect(s1.activeTaskId).toBeNull();
+    expect(typeof s1.createdAt).toBe('number');
+
+    // Cannot claim active task while still CREATING
+    expect(await sessions.claimActiveTask('sess_1', 'task_early', 1100)).toBeNull();
+
+    // CREATING -> READY binds sandboxId
+    const ready = await sessions.markReady('sess_1', 'ctr_1', 1200);
+    expect(ready?.status).toBe('READY');
+    expect(ready?.sandboxId).toBe('ctr_1');
+    expect(ready?.repoUrl).toBe('https://github.com/acme/demo');
+
+    // markReady cannot run twice
+    expect(await sessions.markReady('sess_1', 'ctr_dup', 1250)).toBeNull();
+
+    // activeTaskId CAS: claim once, reject concurrent claim, release only with matching taskId
+    expect((await sessions.claimActiveTask('sess_1', 'task_1', 1300))?.activeTaskId).toBe('task_1');
+    expect(await sessions.claimActiveTask('sess_1', 'task_2', 1310)).toBeNull();
+    expect(await sessions.releaseActiveTask('sess_1', 'task_wrong', 1320)).toBeNull();
+    expect((await sessions.releaseActiveTask('sess_1', 'task_1', 1330))?.activeTaskId).toBeNull();
+
+    // Sandbox detach & rebind with strict CAS against expectedSandboxId
+    expect(await sessions.detachSandbox('sess_1', 'ctr_wrong', 1850)).toBeNull();
+    const detached = await sessions.detachSandbox('sess_1', 'ctr_1', 1900);
+    expect(detached?.sandboxId).toBeNull();
+
+    expect(await sessions.rebindSandbox('sess_1', 'ctr_conflict', 'ctr_1', 1920)).toBeNull();
+    const rebound = await sessions.rebindSandbox('sess_1', 'ctr_2', null, 1950);
+    expect(rebound?.sandboxId).toBe('ctr_2');
+    expect(await sessions.rebindSandbox('sess_1', 'ctr_loser', null, 1960)).toBeNull();
+    expect((await sessions.findById('sess_1'))?.sandboxId).toBe('ctr_2');
+    expect((await sessions.rebindSandbox('sess_1', 'ctr_2b', 'ctr_2', 1970))?.sandboxId).toBe(
+      'ctr_2b'
+    );
+
+    await sessions.touchUpdatedAt('sess_1', 2500);
+    expect((await sessions.findById('sess_1'))?.updatedAt).toBe(2500);
+    expect(await sessions.findById('missing')).toBeNull();
+
+    await sessions.insert({
+      id: 'sess_2',
+      createdAt: 2000,
+      updatedAt: 2000,
+    });
+    expect((await sessions.listRecent()).map((s) => s.id)).toEqual(['sess_1', 'sess_2']);
+
+    // Terminal DESTROYED clears sandboxId and activeTaskId and blocks all subsequent mutations
+    await sessions.claimActiveTask('sess_1', 'task_before_destroy', 2900);
+    const destroyed = await sessions.markDestroyed('sess_1', 3000);
+    expect(destroyed?.status).toBe('DESTROYED');
+    expect(destroyed?.sandboxId).toBeNull();
+    expect(destroyed?.activeTaskId).toBeNull();
+
+    expect(await sessions.claimActiveTask('sess_1', 'task_after', 3100)).toBeNull();
+    expect(await sessions.releaseActiveTask('sess_1', 'task_before_destroy', 3100)).toBeNull();
+    expect(await sessions.rebindSandbox('sess_1', 'ctr_3', null, 3100)).toBeNull();
+    expect(await sessions.detachSandbox('sess_1', 'ctr_2b', 3100)).toBeNull();
+    expect(await sessions.markDestroyed('sess_1', 3100)).toBeNull();
+    await sessions.touchUpdatedAt('sess_1', 9999);
+
+    const finalState = await sessions.findById('sess_1');
+    expect(finalState?.status).toBe('DESTROYED');
+    expect(finalState?.sandboxId).toBeNull();
+    expect(finalState?.activeTaskId).toBeNull();
+    expect(finalState?.updatedAt).toBe(3000);
+  });
+
+  it('enforces single active task per session and generic Task -> TaskNode waiting/resume/cancel guards', async () => {
+    const { sessions, tasks, taskNodes } = await createTestDatabase();
+    await sessions.insert({ id: 'sess_wf', createdAt: 1000, updatedAt: 1000 });
+    await sessions.markReady('sess_wf', 'ctr_wf', 1050);
+
+    // 1. Task 1 with APPROVAL node
+    const t1 = await tasks.insert({ id: 'task_1', sessionId: 'sess_wf', createdAt: 1100 });
+    expect(t1.status).toBe('RUNNING');
+    expect((await tasks.findActiveBySession('sess_wf'))?.id).toBe('task_1');
+
+    // Partial unique index prevents a second active (RUNNING/WAITING) task in the same session
+    await expect(
+      tasks.insert({ id: 'task_dup', sessionId: 'sess_wf', createdAt: 1150 })
+    ).rejects.toThrow();
+
+    // Cannot enter WAITING referencing a missing or RUNNING node
+    const runningNode = await taskNodes.insertIgnoreConflict({
+      id: 'node_agent_1',
+      taskId: 'task_1',
+      sessionId: 'sess_wf',
+      type: 'AGENT_TURN',
+      status: 'RUNNING',
+      input: { prompt: 'fix tests' },
+      createdAt: 1200,
+    });
+    expect(runningNode?.status).toBe('RUNNING');
+    expect(await tasks.enterWaiting('task_1', 'node_agent_1', 1210)).toBeNull();
+    expect(await tasks.enterWaiting('task_1', 'node_missing', 1210)).toBeNull();
+
+    // Resolving a RUNNING node returns not_waiting
+    const notWaitingRes = await taskNodes.resolveWaiting('sess_wf', 'node_agent_1', 'SUCCEEDED');
+    expect(notWaitingRes.status).toBe('not_waiting');
+
+    await taskNodes.completeRunning('node_agent_1', 'SUCCEEDED', {
+      output: { summary: 'needs push' },
+      resolvedAt: 1250,
+    });
+
+    const approvalNode = await taskNodes.insertIgnoreConflict({
+      id: 'node_apr_1',
+      taskId: 'task_1',
+      sessionId: 'sess_wf',
+      parentNodeId: 'node_agent_1',
+      type: 'APPROVAL',
+      status: 'WAITING',
+      input: {
+        toolCallId: 'tc_1',
+        toolName: 'bash',
+        toolArgs: { command: 'git push' },
+        commandOrArgs: 'git push',
+        riskLevel: 'HIGH',
+        ruleId: 'bash_git_push',
+        reason: 'push requires approval',
+      },
+      createdAt: 1300,
+    });
+    expect(approvalNode?.status).toBe('WAITING');
+
+    const waitingTask = await tasks.enterWaiting('task_1', 'node_apr_1', 1350);
+    expect(waitingTask?.status).toBe('WAITING');
+    expect(waitingTask?.currentNodeId).toBe('node_apr_1');
+
+    // While node_apr_1 is WAITING, task cannot complete, fail, cancel, or resume
+    expect(await tasks.markCompleted('task_1', 1400)).toBeNull();
+    expect(await tasks.markFailed('task_1', 'boom', 1400)).toBeNull();
+    expect(await tasks.markCancelled('task_1', 'cancel', 1400)).toBeNull();
+    expect(await tasks.resumeRunning('task_1', 'node_apr_1', 1400)).toBeNull();
+
+    // Resolve WAITING node (session-scoped + idempotent conflict check)
+    expect(await taskNodes.resolveWaiting('sess_other', 'node_apr_1', 'SUCCEEDED')).toEqual({
+      status: 'not_found',
+    });
+    expect(await taskNodes.resolveWaiting('sess_wf', 'node_missing', 'SUCCEEDED')).toEqual({
+      status: 'not_found',
+    });
+
+    const resolved1 = await taskNodes.resolveWaiting(
+      'sess_wf',
+      'node_apr_1',
+      'SUCCEEDED',
+      { output: { decision: 'APPROVE', decisionReason: 'LGTM' }, reason: 'LGTM', resolvedAt: 1500 }
+    );
+    expect(resolved1.status).toBe('resolved');
+    if (resolved1.status === 'resolved') {
+      expect(resolved1.record.status).toBe('SUCCEEDED');
+      expect(resolved1.record.resolvedAt).toBe(1500);
+    }
+
+    const resolved2 = await taskNodes.resolveWaiting('sess_wf', 'node_apr_1', 'REJECTED');
+    expect(resolved2.status).toBe('already_resolved');
+
+    // Wrong currentNodeId cannot resume; matching nodeId resumes and completes cleanly
+    expect(await tasks.resumeRunning('task_1', 'node_other', 1550)).toBeNull();
+    expect((await tasks.resumeRunning('task_1', 'node_apr_1', 1600))?.status).toBe('RUNNING');
+    expect((await tasks.markCompleted('task_1', 1700))?.status).toBe('COMPLETED');
+    expect(await tasks.findActiveBySession('sess_wf')).toBeNull();
+
+    // 2. Task 2 with CIRCUIT_BREAKER node reuses the exact same generic guards & cancellation flow
+    const t2 = await tasks.insert({ id: 'task_2', sessionId: 'sess_wf', createdAt: 2000 });
+    await taskNodes.insertIgnoreConflict({
+      id: 'node_cb_1',
+      taskId: t2.id,
+      sessionId: 'sess_wf',
+      type: 'CIRCUIT_BREAKER',
+      status: 'WAITING',
+      input: {
+        consecutiveFailures: 5,
+        maxConsecutiveFailures: 5,
+        command: 'pytest -q',
+        output: 'AssertionError',
+      },
+      createdAt: 2100,
+    });
+    await tasks.enterWaiting(t2.id, 'node_cb_1', 2150);
+    expect(await taskNodes.listBySessionAndStatus('sess_wf', 'WAITING')).toHaveLength(1);
+
+    const cancelledNodes = await taskNodes.cancelAllWaitingByTask(
+      t2.id,
+      'User aborted circuit breaker',
+      2200
+    );
+    expect(cancelledNodes).toHaveLength(1);
+    expect(cancelledNodes[0].status).toBe('CANCELLED');
+
+    const cancelledTask = await tasks.markCancelled(t2.id, 'User aborted circuit breaker', 2250);
+    expect(cancelledTask?.status).toBe('CANCELLED');
+    expect(cancelledTask?.completedAt).toBe(2250);
+    expect((await tasks.listBySession('sess_wf')).map((t) => t.id)).toEqual(['task_1', 'task_2']);
+  });
+
+  it('orders messages by BIGSERIAL seq and ignores duplicate IDs on conflict', async () => {
+    const { sessions, messages } = await createTestDatabase();
+    await sessions.insert({ id: 'sess_msg', createdAt: 1000, updatedAt: 1000 });
+
+    const m1 = await messages.insertIgnoreConflict({
+      id: 'msg_z',
+      sessionId: 'sess_msg',
+      role: 'user',
+      content: 'first',
+      createdAt: 5000,
+    });
+    expect(m1).toEqual({
+      id: 'msg_z',
+      sessionId: 'sess_msg',
+      parentId: null,
+      role: 'user',
+      content: 'first',
+      createdAt: 5000,
+    });
+
+    const dup = await messages.insertIgnoreConflict({
+      id: 'msg_z',
+      sessionId: 'sess_msg',
+      role: 'user',
+      content: 'duplicate overwrite attempt',
+      createdAt: 6000,
+    });
+    expect(dup).toBeNull();
+    expect((await messages.findById('msg_z'))?.content).toBe('first');
+
+    await messages.insertIgnoreConflict({
+      id: 'msg_a',
+      sessionId: 'sess_msg',
+      parentId: 'msg_z',
+      role: 'assistant',
+      content: 'second',
+      createdAt: 5000,
+    });
+    await messages.insertIgnoreConflict({
+      id: 'msg_m',
+      sessionId: 'sess_msg',
+      parentId: 'msg_a',
+      role: 'user',
+      content: 'third',
+      createdAt: 5000,
+    });
+
+    const list = await messages.listBySession('sess_msg');
+    expect(list.map((m) => m.id)).toEqual(['msg_z', 'msg_a', 'msg_m']);
+    expect(await messages.findLatestIdBySession('sess_msg')).toBe('msg_m');
+    expect(await messages.findLatestIdBySession('missing')).toBeNull();
+  });
+
+  it('stores context entries with insertIgnoreConflict, numeric seq, and fromSeq range scans', async () => {
+    const { sessions, contextEntries } = await createTestDatabase();
+    await sessions.insert({ id: 'sess_ctx', createdAt: 1000, updatedAt: 1000 });
+
+    const e1 = await contextEntries.insertIgnoreConflict({
+      sessionId: 'sess_ctx',
+      entryId: 'ent_1',
+      parentEntryId: null,
+      entryType: 'message',
+      payload: { role: 'user', text: 'hello' },
+      createdAt: 1100,
+    });
+    expect(e1).not.toBeNull();
+    expect(typeof e1?.seq).toBe('number');
+    expect(typeof e1?.createdAt).toBe('number');
+
+    const dup = await contextEntries.insertIgnoreConflict({
+      sessionId: 'sess_ctx',
+      entryId: 'ent_1',
+      parentEntryId: null,
+      entryType: 'message',
+      payload: { role: 'user', text: 'overwritten' },
+      createdAt: 1200,
+    });
+    expect(dup).toBeNull();
+    expect((await contextEntries.findByEntryId('sess_ctx', 'ent_1'))?.payload).toEqual({
+      role: 'user',
+      text: 'hello',
+    });
+
+    const e2 = await contextEntries.insertIgnoreConflict({
+      sessionId: 'sess_ctx',
+      entryId: 'ent_2',
+      parentEntryId: 'ent_1',
+      entryType: 'compaction',
+      payload: { summary: 's1', firstKeptEntryId: 'ent_1' },
+      createdAt: 1300,
+    });
+    const e3 = await contextEntries.insertIgnoreConflict({
+      sessionId: 'sess_ctx',
+      entryId: 'ent_3',
+      parentEntryId: 'ent_2',
+      entryType: 'message',
+      payload: { role: 'assistant', text: 'done' },
+      createdAt: 1400,
+    });
+
+    expect((await contextEntries.listBySession('sess_ctx')).map((e) => e.entryId)).toEqual([
+      'ent_1',
+      'ent_2',
+      'ent_3',
+    ]);
+    expect(
+      (await contextEntries.listBySessionFromSeq('sess_ctx', e2!.seq)).map((e) => e.entryId)
+    ).toEqual(['ent_2', 'ent_3']);
+    expect(e3!.seq).toBeGreaterThan(e2!.seq);
+  });
+
+  it('persists task nodes idempotently and distinguishes resolveWaiting outcomes', async () => {
+    const { sessions, tasks, taskNodes } = await createTestDatabase();
+    await sessions.insert({ id: 'sess_nd', createdAt: 1000, updatedAt: 1000 });
+    await tasks.insert({ id: 'task_nd', sessionId: 'sess_nd', createdAt: 1000 });
+
+    const created = await taskNodes.insertIgnoreConflict({
+      id: 'node_1',
+      taskId: 'task_nd',
+      sessionId: 'sess_nd',
+      type: 'APPROVAL',
+      status: 'WAITING',
+      input: {
+        toolCallId: 'tc_1',
+        toolName: 'mcp__github__create_pull_request',
+        toolArgs: { title: 'Fix bug', head: 'fix', base: 'main' },
+        commandOrArgs: '{"title":"Fix bug"}',
+        riskLevel: 'HIGH',
+        ruleId: 'github_mcp_write',
+        reason: 'PR creation requires approval',
+      },
+      createdAt: 2000,
+    });
+    expect(created?.status).toBe('WAITING');
+
+    const dup = await taskNodes.insertIgnoreConflict({
+      id: 'node_1',
+      taskId: 'task_nd',
+      sessionId: 'sess_nd',
+      type: 'AGENT_TURN',
+      status: 'RUNNING',
+      input: {},
+      createdAt: 2100,
+    });
+    expect(dup).toBeNull();
+    expect(await taskNodes.listWaitingByTask('task_nd')).toHaveLength(1);
+
+    const claim1 = await taskNodes.resolveWaiting('sess_nd', 'node_1', 'SUCCEEDED', {
+      output: { decision: 'APPROVE', decisionReason: 'LGTM' },
+      reason: 'LGTM',
+      resolvedAt: 2200,
+    });
+    expect(claim1.status).toBe('resolved');
+    if (claim1.status === 'resolved') {
+      expect(claim1.record.status).toBe('SUCCEEDED');
+      expect(claim1.record.reason).toBe('LGTM');
+      expect(claim1.record.resolvedAt).toBe(2200);
+    }
+
+    const claim2 = await taskNodes.resolveWaiting('sess_nd', 'node_1', 'REJECTED', {
+      reason: 'Too late',
+      resolvedAt: 2300,
+    });
+    expect(claim2.status).toBe('already_resolved');
+    if (claim2.status === 'already_resolved') {
+      expect(claim2.record.status).toBe('SUCCEEDED');
+    }
+
+    expect(await taskNodes.resolveWaiting('sess_nd', 'node_missing', 'SUCCEEDED')).toEqual({
+      status: 'not_found',
+    });
+    expect(await taskNodes.resolveWaiting('sess_other', 'node_1', 'SUCCEEDED')).toEqual({
+      status: 'not_found',
+    });
+
+    expect((await taskNodes.findById('node_1'))?.status).toBe('SUCCEEDED');
+    expect(await taskNodes.listByTask('task_nd')).toHaveLength(1);
+    expect(await taskNodes.listWaitingByTask('task_nd')).toHaveLength(0);
+  });
+
+  it('upserts real BYTEA workspace snapshots as Buffer and preserves createdAt', async () => {
+    const { sessions, snapshots } = await createTestDatabase();
+    await sessions.insert({ id: 'sess_snap', createdAt: 1000, updatedAt: 1000 });
+
+    const buf1 = Buffer.from('mock-tar-archive-v1');
+    const saved1 = await snapshots.upsert({
+      sessionId: 'sess_snap',
+      archiveBytes: buf1,
+      createdAt: 2000,
+      updatedAt: 2000,
+    });
+    expect(Buffer.isBuffer(saved1.archiveBytes)).toBe(true);
+    expect(saved1.archiveBytes.equals(buf1)).toBe(true);
+    expect(saved1.sizeBytes).toBe(buf1.length);
+
+    const buf2 = Buffer.from('mock-tar-archive-version-2');
+    const saved2 = await snapshots.upsert({
+      sessionId: 'sess_snap',
+      archiveBytes: buf2,
+      createdAt: 3000,
+      updatedAt: 3500,
+    });
+    expect(saved2.createdAt).toBe(2000);
+    expect(saved2.updatedAt).toBe(3500);
+    expect(saved2.sizeBytes).toBe(buf2.length);
+
+    const loaded = await snapshots.findBySessionId('sess_snap');
+    expect(Buffer.isBuffer(loaded?.archiveBytes)).toBe(true);
+    expect(loaded?.archiveBytes.equals(buf2)).toBe(true);
+
+    await snapshots.deleteBySessionId('sess_snap');
+    expect(await snapshots.findBySessionId('sess_snap')).toBeNull();
+  });
+
+  it('commits and rolls back multi-table writes atomically via Database.transaction()', async () => {
+    const { db, sessions, tasks, taskNodes, messages, contextEntries, snapshots } =
+      await createTestDatabase();
+    await sessions.insert({ id: 'sess_tx', createdAt: 1000, updatedAt: 1000 });
+    await sessions.markReady('sess_tx', 'ctr_tx', 1000);
+    await sessions.claimActiveTask('sess_tx', 'task_tx', 1000);
+    await tasks.insert({ id: 'task_tx', sessionId: 'sess_tx', createdAt: 1000 });
+
+    await expect(
+      db.transaction(async (tx) => {
+        await contextEntries.insertIgnoreConflict(
+          {
+            sessionId: 'sess_tx',
+            entryId: 'ent_rb',
+            entryType: 'message',
+            payload: { ok: false },
+            createdAt: 2000,
+          },
+          tx
+        );
+        await messages.insertIgnoreConflict(
+          {
+            id: 'msg_rb',
+            sessionId: 'sess_tx',
+            role: 'assistant',
+            content: 'should roll back',
+            createdAt: 2000,
+          },
+          tx
+        );
+        await taskNodes.insertIgnoreConflict(
+          {
+            id: 'node_rb',
+            taskId: 'task_tx',
+            sessionId: 'sess_tx',
+            type: 'APPROVAL',
+            status: 'WAITING',
+            input: {
+              toolCallId: 'tc_rb',
+              toolName: 'bash',
+              toolArgs: { command: 'rm -rf /tmp/x' },
+              commandOrArgs: 'rm -rf /tmp/x',
+              riskLevel: 'HIGH',
+              ruleId: 'bash_destructive_rm',
+              reason: 'danger',
+            },
+            createdAt: 2000,
+          },
+          tx
+        );
+        await snapshots.upsert(
+          {
+            sessionId: 'sess_tx',
+            archiveBytes: Buffer.from('rolled-back'),
+            createdAt: 2000,
+            updatedAt: 2000,
+          },
+          tx
+        );
+        await tasks.enterWaiting('task_tx', 'node_rb', 2000, tx);
+
+        throw new Error('simulated mid-transaction failure');
+      })
+    ).rejects.toThrow('simulated mid-transaction failure');
+
+    expect(await contextEntries.listBySession('sess_tx')).toEqual([]);
+    expect(await messages.listBySession('sess_tx')).toEqual([]);
+    expect(await taskNodes.listByTask('task_tx')).toEqual([]);
+    expect(await snapshots.findBySessionId('sess_tx')).toBeNull();
+    expect((await tasks.findById('task_tx'))?.status).toBe('RUNNING');
+
+    await db.transaction(async (tx) => {
+      await contextEntries.insertIgnoreConflict(
+        {
+          sessionId: 'sess_tx',
+          entryId: 'ent_ok',
+          entryType: 'message',
+          payload: { ok: true },
+          createdAt: 3000,
+        },
+        tx
+      );
+      await messages.insertIgnoreConflict(
+        {
+          id: 'msg_ok',
+          sessionId: 'sess_tx',
+          role: 'assistant',
+          content: 'committed',
+          createdAt: 3000,
+        },
+        tx
+      );
+      await taskNodes.insertIgnoreConflict(
+        {
+          id: 'node_ok',
+          taskId: 'task_tx',
+          sessionId: 'sess_tx',
+          type: 'APPROVAL',
+          status: 'WAITING',
+          input: {
+            toolCallId: 'tc_ok',
+            toolName: 'bash',
+            toolArgs: { command: 'git push' },
+            commandOrArgs: 'git push',
+            riskLevel: 'HIGH',
+            ruleId: 'bash_git_push',
+            reason: 'network mutation',
+          },
+          createdAt: 3000,
+        },
+        tx
+      );
+      await snapshots.upsert(
+        {
+          sessionId: 'sess_tx',
+          archiveBytes: Buffer.from('committed-snapshot'),
+          createdAt: 3000,
+          updatedAt: 3000,
+        },
+        tx
+      );
+      await tasks.enterWaiting('task_tx', 'node_ok', 3000, tx);
+    });
+
+    expect((await contextEntries.listBySession('sess_tx')).map((e) => e.entryId)).toEqual([
+      'ent_ok',
+    ]);
+    expect((await messages.listBySession('sess_tx')).map((m) => m.id)).toEqual(['msg_ok']);
+    expect((await taskNodes.findById('node_ok'))?.status).toBe('WAITING');
+    expect((await snapshots.findBySessionId('sess_tx'))?.archiveBytes.toString()).toBe(
+      'committed-snapshot'
+    );
+    const committedTask = await tasks.findById('task_tx');
+    expect(committedTask?.status).toBe('WAITING');
+    expect(committedTask?.currentNodeId).toBe('node_ok');
+    expect(committedTask?.updatedAt).toBe(3000);
   });
 });
 
@@ -603,5 +1009,91 @@ describe('EventCacheStore (Redis Streams + Exact Pub/Sub)', () => {
     });
     await expect(failingCache.init()).rejects.toThrow(/FATAL: Failed to connect to Redis/);
     expect(pingAlerts[0]).toContain('[ALERT][Redis]');
+  });
+
+  it('rolls back local listener state on subscribe failure and keeps catch-up ordering & queue error recovery', async () => {
+    const { cmdClient, subClient } = createInProcessRedisBus();
+    const alerts: string[] = [];
+    const cache = new EventCacheStore({
+      redisClient: cmdClient,
+      subscriberClient: subClient,
+      onAlert: (msg) => alerts.push(msg),
+    });
+    await cache.init();
+
+    // 1. subscribeSession rolls back channelListeners on failure so subsequent retry succeeds
+    const origSub = subClient.subscribe as ReturnType<typeof vi.fn>;
+    origSub.mockRejectedValueOnce(new Error('subscribe failed'));
+    await expect(cache.subscribeSession('s_retry', () => {})).rejects.toThrow('subscribe failed');
+    expect(cache.getSubscribedChannelCount()).toBe(0);
+
+    const unsubRetry = await cache.subscribeSession('s_retry', () => {});
+    expect(cache.getSubscribedChannelCount()).toBe(1);
+    await unsubRetry();
+
+    // 2. Live event arriving while buffered events drain must NOT overtake buffered events
+    await cache.appendEvent('s_order', 'text_delta', { delta: '1' });
+    let releaseFirstBuffered!: () => void;
+    const firstBufferedGate = new Promise<void>((resolve) => {
+      releaseFirstBuffered = resolve;
+    });
+
+    const origXrange = cmdClient.xrange as ReturnType<typeof vi.fn>;
+    origXrange.mockImplementationOnce(async () => {
+      // Simulate event 2 arriving via Pub/Sub while catch-up is still in progress
+      await cache.appendEvent('s_order', 'text_delta', { delta: '2' });
+      return [
+        [
+          '1-0',
+          [
+            'data',
+            JSON.stringify({
+              eventId: 1,
+              sessionId: 's_order',
+              timestamp: 100,
+              type: 'text_delta',
+              payload: { delta: '1' },
+            }),
+          ],
+        ],
+      ];
+    });
+
+    const delivered: number[] = [];
+    const catchUpPromise = cache.subscribeSessionWithCatchUp('s_order', 0, async (ev) => {
+      if (ev.eventId === 2 && delivered.length === 1) {
+        // Pause during buffered event 2 while live event 3 arrives
+        await firstBufferedGate;
+      }
+      delivered.push(ev.eventId);
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    await cache.appendEvent('s_order', 'text_delta', { delta: '3' });
+    releaseFirstBuffered();
+
+    const unsubOrder = await catchUpPromise;
+    await new Promise((r) => setTimeout(r, 10));
+    expect(delivered).toEqual([1, 2, 3]);
+    await unsubOrder();
+
+    // 3. Throwing listener on event N does not poison queue for event N+1
+    const recovered: number[] = [];
+    const unsubQueue = await cache.subscribeSessionWithCatchUp('s_queue', 0, (ev) => {
+      if (ev.eventId === 1) {
+        throw new Error('transient downstream error');
+      }
+      recovered.push(ev.eventId);
+    });
+
+    await cache.appendEvent('s_queue', 'text_delta', { delta: 'bad' });
+    await cache.appendEvent('s_queue', 'text_delta', { delta: 'good' });
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(recovered).toEqual([2]);
+    expect(alerts.some((a) => a.includes('SSE listener error'))).toBe(true);
+
+    await unsubQueue();
+    await cache.close();
   });
 });

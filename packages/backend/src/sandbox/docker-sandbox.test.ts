@@ -280,4 +280,49 @@ describe('HardenedDockerSandbox', () => {
       /exceeds maximum allowed size/
     );
   });
+
+  it('safely quotes subDir with spaces, quotes, and $ characters in listFiles', async () => {
+    let capturedCmd: string[] = [];
+    const containerExec = vi.fn().mockImplementation(async (opts: { Cmd: string[] }) => {
+      capturedCmd = opts.Cmd;
+      return {
+        start: async () => {
+          const stream = new PassThrough();
+          queueMicrotask(() => {
+            stream.write(JSON.stringify([{ path: "sub's dir/$app.py", size: 12 }]));
+            stream.end();
+          });
+          return stream;
+        },
+        inspect: async () => ({ ExitCode: 0 }),
+      };
+    });
+
+    const mockContainer = {
+      id: 'ctr_list',
+      start: vi.fn().mockResolvedValue(undefined),
+      exec: containerExec,
+    };
+    const mockDocker = {
+      createContainer: vi.fn().mockResolvedValue(mockContainer),
+      modem: {
+        demuxStream: (src: Readable, out: PassThrough, _err: PassThrough) => {
+          src.pipe(out, { end: false });
+        },
+      },
+    } as unknown as Docker;
+
+    const sandbox = new HardenedDockerSandbox({
+      sessionId: 'sess_list',
+      runtime: 'runc',
+      docker: mockDocker,
+      idleTimeoutMs: 0,
+    });
+    await sandbox.start();
+
+    const entries = await sandbox.listFiles("sub's dir/$test");
+    expect(entries).toEqual([{ path: "sub's dir/$app.py", size: 12 }]);
+    expect(capturedCmd[capturedCmd.length - 1]).toContain("'\\''");
+    expect(capturedCmd[capturedCmd.length - 1]).toContain("sys.argv[1]");
+  });
 });

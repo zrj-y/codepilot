@@ -17,18 +17,13 @@ export interface SseEventEnvelope<TPayload = Record<string, unknown>> {
   payload: TPayload;
 }
 
-export type SessionStatus =
-  | 'CREATING'
-  | 'READY'
-  | 'RUNNING'
-  | 'WAITING_APPROVAL'
-  | 'ERROR'
-  | 'DESTROYED';
+export type SessionStatus = 'CREATING' | 'READY' | 'DESTROYED';
 
 export interface SessionRecord {
   id: string;
   sandboxId: string | null;
   status: SessionStatus;
+  activeTaskId: string | null;
   repoUrl: string | null;
   createdAt: number;
   updatedAt: number;
@@ -45,21 +40,80 @@ export interface MessageRecord {
   createdAt: number;
 }
 
-export type ApprovalStatus = 'PENDING' | 'APPROVE' | 'REJECT';
+export type ApprovalDecision = 'APPROVE' | 'REJECT';
 
-export interface ApprovalAuditRecord {
-  approvalId: string;
+export type TaskStatus = 'RUNNING' | 'WAITING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
+
+export interface TaskRecord {
+  seq: number;
+  id: string;
   sessionId: string;
+  triggerMessageId: string | null;
+  status: TaskStatus;
+  currentNodeId: string | null;
+  errorMessage: string | null;
+  createdAt: number;
+  updatedAt: number;
+  completedAt: number | null;
+}
+
+export type BuiltinTaskNodeType =
+  | 'AGENT_TURN'
+  | 'APPROVAL'
+  | 'CIRCUIT_BREAKER'
+  | 'USER_INPUT';
+
+export type TaskNodeType = BuiltinTaskNodeType | (string & {});
+
+export type TaskNodeStatus =
+  | 'RUNNING'
+  | 'WAITING'
+  | 'SUCCEEDED'
+  | 'REJECTED'
+  | 'FAILED'
+  | 'CANCELLED';
+
+export interface TaskNodeRecord {
+  seq: number;
+  id: string;
+  taskId: string;
+  sessionId: string;
+  parentNodeId: string | null;
+  type: TaskNodeType;
+  status: TaskNodeStatus;
+  input: Record<string, unknown>;
+  output: Record<string, unknown> | null;
+  reason: string | null;
+  createdAt: number;
+  updatedAt: number;
+  resolvedAt: number | null;
+}
+
+export interface ApprovalNodeInput {
   toolCallId: string;
   toolName: string;
   toolArgs: Record<string, unknown>;
   commandOrArgs: string;
   riskLevel: 'HIGH';
+  ruleId: string;
   reason: string;
-  status: ApprovalStatus;
-  decisionReason: string | null;
-  createdAt: number;
-  resolvedAt: number | null;
+}
+
+export interface ApprovalNodeOutput {
+  decision: ApprovalDecision;
+  decisionReason?: string | null;
+}
+
+export interface CircuitBreakerNodeInput {
+  consecutiveFailures: number;
+  maxConsecutiveFailures: number;
+  command: string;
+  output: string;
+}
+
+export interface CircuitBreakerNodeOutput {
+  action: 'RESUME' | 'ABORT';
+  reason?: string | null;
 }
 
 export interface WorkspaceSnapshotRecord {
@@ -68,4 +122,14 @@ export interface WorkspaceSnapshotRecord {
   sizeBytes: number;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface SessionContextEntryRecord {
+  seq: number;
+  sessionId: string;
+  entryId: string;
+  parentEntryId: string | null;
+  entryType: string;
+  payload: Record<string, unknown>;
+  createdAt: number;
 }
