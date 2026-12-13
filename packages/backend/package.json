@@ -21,6 +21,7 @@
     "ioredis": "^5.5.0",
     "pg": "^8.13.3",
     "prom-client": "15.1.2",
+    "redlock-universal": "^0.8.10",
     "tar-stream": "^3.1.7"
   },
   "devDependencies": {

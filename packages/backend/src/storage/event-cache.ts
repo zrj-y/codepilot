@@ -1,63 +1,14 @@
-import { randomUUID } from 'node:crypto';
-import { Redis } from 'ioredis';
+import type { RedisConnection, RedisSubscriberClientLike } from './redis.js';
 import type { SseEventEnvelope, SseEventType } from './types.js';
 
-export const DEFAULT_REDIS_URL = 'redis://localhost:6379';
 export const DEFAULT_EVENT_WINDOW_SIZE = 500;
-export const DEFAULT_LOCK_TTL_MS = 60_000;
 export const DEFAULT_KEY_TTL_SECONDS = 24 * 60 * 60;
-
-const RELEASE_LOCK_LUA = `
-if redis.call("get", KEYS[1]) == ARGV[1] then
-  return redis.call("del", KEYS[1])
-else
-  return 0
-end
-`;
-
-export interface RedisCommandClientLike {
-  connect?: () => Promise<void>;
-  ping(): Promise<string>;
-  incr(key: string): Promise<number>;
-  xadd(key: string, ...args: string[]): Promise<string | null>;
-  xrange(key: string, start: string, end: string): Promise<[string, string[]][]>;
-  publish(channel: string, message: string): Promise<number>;
-  expire(key: string, seconds: number): Promise<number>;
-  set(
-    key: string,
-    value: string,
-    pxMode: 'PX',
-    ttlMs: number,
-    nxMode: 'NX'
-  ): Promise<'OK' | null>;
-  eval(script: string, numkeys: number, ...args: string[]): Promise<unknown>;
-  del(...keys: string[]): Promise<number>;
-  quit(): Promise<unknown>;
-  disconnect?: () => void;
-}
-
-export interface RedisSubscriberClientLike {
-  connect?: () => Promise<void>;
-  ping(): Promise<string>;
-  subscribe(...channels: string[]): Promise<unknown>;
-  unsubscribe(...channels: string[]): Promise<unknown>;
-  on(event: 'message', listener: (channel: string, message: string) => void): unknown;
-  off?(event: 'message', listener: (channel: string, message: string) => void): unknown;
-  quit(): Promise<unknown>;
-  disconnect?: () => void;
-}
 
 export type SessionEventListener = (event: SseEventEnvelope) => void | Promise<void>;
 
 export interface EventCacheOptions {
-  redisUrl?: string;
-  redisClient?: RedisCommandClientLike;
-  subscriberClient?: RedisSubscriberClientLike;
   windowSize?: number;
-  keyPrefix?: string;
   keyTtlSeconds?: number;
-  connectTimeoutMs?: number;
-  onAlert?: (message: string, error?: unknown) => void;
 }
 
 function parseStreamEntry(fields: string[]): SseEventEnvelope | null {
@@ -78,174 +29,66 @@ function parseStreamEntry(fields: string[]): SseEventEnvelope | null {
 
 /**
  * Multi-instance Redis event cache & real-time SSE coordinator:
- * - Uses 2 dedicated Redis connections per backend instance (1 non-blocking command connection + 1 shared exact Pub/Sub subscriber).
- * - Stores a 500-event sliding window per session via Redis Streams (`XADD MAXLEN ~ 500`) for Last-Event-ID replay.
- * - Broadcasts live events on exact per-session channels (`SUBSCRIBE` / `UNSUBSCRIBE` reference-counted locally) so other replicas receive 0 noise.
- * - Fail-Fast on startup: alerts and throws fatally if Redis is unconfigured or unreachable.
+ * - Stores a 500-event sliding window per session via Redis Streams (`XADD MAXLEN ~ 500`) for `Last-Event-ID` replay.
+ * - Broadcasts live events on exact per-session channels (`SUBSCRIBE` / `UNSUBSCRIBE` reference-counted locally).
  */
 export class EventCacheStore {
-  private readonly redisUrl: string;
-  private readonly injectedCmdClient?: RedisCommandClientLike;
-  private readonly injectedSubClient?: RedisSubscriberClientLike;
   private readonly windowSize: number;
-  private readonly keyPrefix: string;
   private readonly keyTtlSeconds: number;
-  private readonly connectTimeoutMs: number;
-  private readonly onAlert: (message: string, error?: unknown) => void;
-
-  private cmdClient: RedisCommandClientLike | null = null;
-  private subClient: RedisSubscriberClientLike | null = null;
-  private ownsCmdClient = false;
-  private ownsSubClient = false;
 
   private readonly channelListeners = new Map<string, Set<SessionEventListener>>();
   private readonly subscribingChannels = new Map<string, Promise<void>>();
+  private boundSubClient: RedisSubscriberClientLike | null = null;
   private messageHandler: ((channel: string, message: string) => void) | null = null;
 
-  constructor(options: EventCacheOptions = {}) {
-    this.redisUrl =
-      options.redisUrl !== undefined
-        ? options.redisUrl.trim()
-        : (process.env.REDIS_URL ?? DEFAULT_REDIS_URL).trim();
-    this.injectedCmdClient = options.redisClient;
-    this.injectedSubClient = options.subscriberClient;
+  constructor(
+    private readonly redis: RedisConnection,
+    options: EventCacheOptions = {}
+  ) {
     this.windowSize = options.windowSize ?? DEFAULT_EVENT_WINDOW_SIZE;
-    this.keyPrefix = options.keyPrefix ?? 'codepilot';
     this.keyTtlSeconds = options.keyTtlSeconds ?? DEFAULT_KEY_TTL_SECONDS;
-    this.connectTimeoutMs = options.connectTimeoutMs ?? 2000;
-    this.onAlert =
-      options.onAlert ??
-      ((message, error) => {
-        console.error(message, error ?? '');
-      });
+    this.redis.onClose(() => {
+      this.detachSubscriberHandler();
+      this.channelListeners.clear();
+      this.subscribingChannels.clear();
+    });
   }
 
   private seqKey(sessionId: string): string {
-    return `${this.keyPrefix}:session:${sessionId}:seq`;
+    return `${this.redis.prefix}:session:${sessionId}:seq`;
   }
 
   private streamKey(sessionId: string): string {
-    return `${this.keyPrefix}:session:${sessionId}:stream`;
+    return `${this.redis.prefix}:session:${sessionId}:stream`;
   }
 
   private liveChannel(sessionId: string): string {
-    return `${this.keyPrefix}:live:${sessionId}`;
-  }
-
-  private lockKey(sessionId: string): string {
-    return `${this.keyPrefix}:session:${sessionId}:lock`;
+    return `${this.redis.prefix}:live:${sessionId}`;
   }
 
   public getSubscribedChannelCount(): number {
     return this.channelListeners.size;
   }
 
-  private ensureCmdClient(): RedisCommandClientLike {
-    if (!this.cmdClient) {
-      throw new Error('EventCacheStore has not been initialized. Call init() first.');
+  private ensureSubscriberBound(): RedisSubscriberClientLike {
+    const sub = this.redis.sub;
+    if (this.boundSubClient !== sub) {
+      this.detachSubscriberHandler();
+      this.messageHandler = (channel: string, message: string) => {
+        this.handlePubSubMessage(channel, message);
+      };
+      sub.on('message', this.messageHandler);
+      this.boundSubClient = sub;
     }
-    return this.cmdClient;
+    return sub;
   }
 
-  private ensureSubClient(): RedisSubscriberClientLike {
-    if (!this.subClient) {
-      throw new Error('EventCacheStore subscriber client is not initialized. Call init() first.');
+  private detachSubscriberHandler(): void {
+    if (this.boundSubClient && this.messageHandler && this.boundSubClient.off) {
+      this.boundSubClient.off('message', this.messageHandler);
     }
-    return this.subClient;
-  }
-
-  private createOwnedRedis(label: string, isInitialized: () => boolean): Redis {
-    const client = new Redis(this.redisUrl, {
-      lazyConnect: true,
-      maxRetriesPerRequest: 3,
-      connectTimeout: this.connectTimeoutMs,
-      retryStrategy: (times) => (isInitialized() ? Math.min(times * 200, 2000) : null),
-    });
-    client.on('error', (err) => {
-      this.onAlert(`[ALERT][Redis][${label}] connection error`, err);
-    });
-    return client;
-  }
-
-  /**
-   * Initializes and verifies both command and subscriber Redis connections.
-   * Alerts and throws fatally if Redis is unconfigured or unreachable.
-   */
-  public async init(): Promise<void> {
-    if (!this.injectedCmdClient && !this.redisUrl) {
-      const msg = '[ALERT][Redis] REDIS_URL is required and cannot be empty.';
-      this.onAlert(msg);
-      throw new Error('FATAL: REDIS_URL is required and cannot be empty.');
-    }
-
-    let initialized = false;
-    let candidateCmd: RedisCommandClientLike;
-    let candidateSub: RedisSubscriberClientLike | null = null;
-    let ownsCmd = false;
-    let ownsSub = false;
-
-    if (this.injectedCmdClient) {
-      candidateCmd = this.injectedCmdClient;
-    } else {
-      candidateCmd = this.createOwnedRedis('cmd', () => initialized) as unknown as RedisCommandClientLike;
-      ownsCmd = true;
-    }
-
-    if (this.injectedSubClient) {
-      candidateSub = this.injectedSubClient;
-    } else if (!this.injectedCmdClient) {
-      candidateSub = this.createOwnedRedis('sub', () => initialized) as unknown as RedisSubscriberClientLike;
-      ownsSub = true;
-    } else if (this.redisUrl) {
-      // Allows tests that only inject cmdClient without exercising pub/sub unless needed,
-      // or uses injected subscriberClient when provided.
-      candidateSub = null;
-    }
-
-    try {
-      if (ownsCmd && candidateCmd.connect) {
-        await candidateCmd.connect();
-      }
-      await candidateCmd.ping();
-
-      if (candidateSub) {
-        if (ownsSub && candidateSub.connect) {
-          await candidateSub.connect();
-        }
-        await candidateSub.ping();
-      }
-
-      initialized = true;
-      this.cmdClient = candidateCmd;
-      this.subClient = candidateSub;
-      this.ownsCmdClient = ownsCmd;
-      this.ownsSubClient = ownsSub;
-
-      if (this.subClient) {
-        this.messageHandler = (channel: string, message: string) => {
-          this.handlePubSubMessage(channel, message);
-        };
-        this.subClient.on('message', this.messageHandler);
-      }
-    } catch (err) {
-      if (ownsCmd) {
-        try {
-          candidateCmd.disconnect?.();
-        } catch {
-          // Best-effort cleanup after failed startup probe
-        }
-      }
-      if (ownsSub && candidateSub) {
-        try {
-          candidateSub.disconnect?.();
-        } catch {
-          // Best-effort cleanup after failed startup probe
-        }
-      }
-      const msg = `[ALERT][Redis] Failed to connect to Redis during startup.`;
-      this.onAlert(msg, err);
-      throw new Error(`FATAL: Failed to connect to Redis: ${String(err)}`, { cause: err });
-    }
+    this.boundSubClient = null;
+    this.messageHandler = null;
   }
 
   private handlePubSubMessage(channel: string, rawMessage: string): void {
@@ -267,10 +110,10 @@ export class EventCacheStore {
     for (const listener of [...listeners]) {
       try {
         void Promise.resolve(listener(parsed)).catch((err) => {
-          this.onAlert(`[ALERT][Redis] SSE listener error on ${channel}`, err);
+          this.redis.alert(`[ALERT][Redis] SSE listener error on ${channel}`, err);
         });
       } catch (err) {
-        this.onAlert(`[ALERT][Redis] SSE listener sync error on ${channel}`, err);
+        this.redis.alert(`[ALERT][Redis] SSE listener sync error on ${channel}`, err);
       }
     }
   }
@@ -285,7 +128,7 @@ export class EventCacheStore {
     payload: TPayload,
     timestamp = Date.now()
   ): Promise<SseEventEnvelope<TPayload>> {
-    const client = this.ensureCmdClient();
+    const client = this.redis.cmd;
     const seqKey = this.seqKey(sessionId);
     const streamKey = this.streamKey(sessionId);
     const liveChannel = this.liveChannel(sessionId);
@@ -322,7 +165,7 @@ export class EventCacheStore {
    * Non-blocking Stream catch-up query (`XRANGE key - +`) returning events with eventId > lastEventId.
    */
   public async getEventsSince(sessionId: string, lastEventId: number): Promise<SseEventEnvelope[]> {
-    const client = this.ensureCmdClient();
+    const client = this.redis.cmd;
     const entries = await client.xrange(this.streamKey(sessionId), '-', '+');
     const parsed: SseEventEnvelope[] = [];
 
@@ -346,7 +189,7 @@ export class EventCacheStore {
     sessionId: string,
     listener: SessionEventListener
   ): Promise<() => Promise<void>> {
-    const sub = this.ensureSubClient();
+    const sub = this.ensureSubscriberBound();
     const channel = this.liveChannel(sessionId);
     let set = this.channelListeners.get(channel);
     const isFirstLocalListener = !set || set.size === 0;
@@ -402,8 +245,8 @@ export class EventCacheStore {
       currentSet.delete(listener);
       if (currentSet.size === 0) {
         this.channelListeners.delete(channel);
-        if (this.subClient) {
-          await this.subClient.unsubscribe(channel);
+        if (this.redis.hasSubscriber) {
+          await this.redis.sub.unsubscribe(channel);
         }
       }
     };
@@ -477,61 +320,7 @@ export class EventCacheStore {
     return unsubscribe;
   }
 
-  public async acquireSessionLock(
-    sessionId: string,
-    ttlMs = DEFAULT_LOCK_TTL_MS
-  ): Promise<string | null> {
-    const client = this.ensureCmdClient();
-    const token = randomUUID();
-    const res = await client.set(this.lockKey(sessionId), token, 'PX', ttlMs, 'NX');
-    return res === 'OK' ? token : null;
-  }
-
-  public async releaseSessionLock(sessionId: string, lockToken: string): Promise<boolean> {
-    const client = this.ensureCmdClient();
-    const res = await client.eval(RELEASE_LOCK_LUA, 1, this.lockKey(sessionId), lockToken);
-    return Number(res) === 1;
-  }
-
   public async clearSession(sessionId: string): Promise<void> {
-    const client = this.ensureCmdClient();
-    await client.del(this.seqKey(sessionId), this.streamKey(sessionId), this.lockKey(sessionId));
-  }
-
-  public async close(): Promise<void> {
-    this.channelListeners.clear();
-    this.subscribingChannels.clear();
-
-    const cmd = this.cmdClient;
-    const sub = this.subClient;
-    const ownsCmd = this.ownsCmdClient;
-    const ownsSub = this.ownsSubClient;
-
-    if (sub && this.messageHandler && sub.off) {
-      sub.off('message', this.messageHandler);
-    }
-    this.messageHandler = null;
-    this.cmdClient = null;
-    this.subClient = null;
-    this.ownsCmdClient = false;
-    this.ownsSubClient = false;
-
-    const closeOne = async (
-      c: { quit(): Promise<unknown>; disconnect?: () => void } | null,
-      owns: boolean
-    ) => {
-      if (!c || !owns) return;
-      try {
-        await c.quit();
-      } catch {
-        try {
-          c.disconnect?.();
-        } catch {
-          // Best-effort cleanup on shutdown
-        }
-      }
-    };
-
-    await Promise.all([closeOne(cmd, ownsCmd), closeOne(sub, ownsSub)]);
+    await this.redis.cmd.del(this.seqKey(sessionId), this.streamKey(sessionId));
   }
 }

@@ -8,6 +8,8 @@ import {
   Database,
   EventCacheStore,
   MessageRepository,
+  RedisConnection,
+  SessionLockManager,
   SessionRepository,
   SnapshotRepository,
   TaskNodeRepository,
@@ -66,6 +68,7 @@ function createInProcessRedisBus(): {
   };
 
   const cmdClient: RedisCommandClientLike = {
+    status: 'ready',
     ping: vi.fn(async () => 'PONG'),
     incr: vi.fn(async (key: string) => {
       const existing = getValidKv(key);
@@ -107,13 +110,54 @@ function createInProcessRedisBus(): {
       return 1;
     }),
     expire: vi.fn(async () => 1),
+    get: vi.fn(async (key: string) => getValidKv(key)?.value ?? null),
     set: vi.fn(async (key: string, value: string, _px: 'PX', ttlMs: number, _nx: 'NX') => {
       if (getValidKv(key)) return null;
       kv.set(key, { value, expiresAt: Date.now() + ttlMs });
       return 'OK';
     }),
-    eval: vi.fn(async (_script: string, _numkeys: number, ...args: string[]) => {
-      const [key, expectedToken] = args;
+    evalsha: vi.fn(async () => {
+      throw new Error('NOSCRIPT No matching script. Please use EVAL.');
+    }),
+    call: vi.fn(async (command: string, ...args: unknown[]) => {
+      if (command.toLowerCase() !== 'eval') {
+        throw new Error(`Unsupported mock Redis call command: ${command}`);
+      }
+      const [scriptRaw, numKeysRaw, ...rest] = args;
+      const script = String(scriptRaw);
+      const numKeys = Number(numKeysRaw);
+      const key = String(rest[0]);
+      const scriptArgs = rest.slice(numKeys).map(String);
+
+      if (script.includes('PTTL')) {
+        const [expectedValue, minTtlStr, newTtlStr] = scriptArgs;
+        const entry = getValidKv(key);
+        if (!entry) {
+          return [-1, -2];
+        }
+        const currentTtl =
+          entry.expiresAt === null ? 999_999 : Math.max(0, entry.expiresAt - Date.now());
+        if (currentTtl < Number(minTtlStr)) {
+          return [0, currentTtl];
+        }
+        if (entry.value === expectedValue) {
+          kv.set(key, { value: entry.value, expiresAt: Date.now() + Number(newTtlStr) });
+          return [1, currentTtl];
+        }
+        return [-1, currentTtl];
+      }
+
+      if (script.includes('PEXPIRE') || script.includes('pexpire')) {
+        const [expectedToken, ttlMsArg] = scriptArgs;
+        const existing = getValidKv(key);
+        if (!existing || existing.value !== expectedToken) {
+          return 0;
+        }
+        kv.set(key, { value: existing.value, expiresAt: Date.now() + Number(ttlMsArg) });
+        return 1;
+      }
+
+      const [expectedToken] = scriptArgs;
       const existing = getValidKv(key);
       if (existing && existing.value === expectedToken) {
         kv.delete(key);
@@ -831,6 +875,67 @@ describe('PostgreSQL Drizzle Storage (PGlite)', () => {
   });
 });
 
+describe('RedisConnection', () => {
+  it('alerts and fails fatally on startup when REDIS_URL is empty or ping fails', async () => {
+    const emptyAlerts: string[] = [];
+    const emptyRedis = new RedisConnection({
+      redisUrl: '',
+      onAlert: (msg) => emptyAlerts.push(msg),
+    });
+    await expect(emptyRedis.init()).rejects.toThrow(/FATAL: REDIS_URL is required/);
+    expect(emptyAlerts[0]).toContain('[ALERT][Redis]');
+
+    const pingAlerts: string[] = [];
+    const failingCmd = {
+      ping: vi.fn(async () => {
+        throw new Error('ECONNREFUSED');
+      }),
+    } as unknown as RedisCommandClientLike;
+
+    const failingRedis = new RedisConnection({
+      redisClient: failingCmd,
+      onAlert: (msg) => pingAlerts.push(msg),
+    });
+    await expect(failingRedis.init()).rejects.toThrow(/FATAL: Failed to connect to Redis/);
+    expect(pingAlerts[0]).toContain('[ALERT][Redis]');
+  });
+
+  it('keeps init() idempotent (sequential and concurrent) and aborts cleanly if closed mid-init', async () => {
+    const { cmdClient, subClient } = createInProcessRedisBus();
+    const redis = new RedisConnection({
+      redisClient: cmdClient,
+      subscriberClient: subClient,
+    });
+    await Promise.all([redis.init(), redis.init()]);
+    await redis.init();
+
+    expect(cmdClient.ping).toHaveBeenCalledTimes(1);
+    expect(redis.isInitialized).toBe(true);
+    await redis.close();
+    expect(redis.isInitialized).toBe(false);
+
+    // close() while ping() is in-flight prevents leaked initialized state
+    let resolvePing!: (val: string) => void;
+    const racingCmd = {
+      ping: vi.fn(
+        () =>
+          new Promise<string>((resolve) => {
+            resolvePing = resolve;
+          })
+      ),
+      quit: vi.fn(async () => 'OK'),
+      disconnect: vi.fn(),
+    } as unknown as RedisCommandClientLike;
+
+    const racingRedis = new RedisConnection({ redisClient: racingCmd });
+    const initPromise = racingRedis.init();
+    await racingRedis.close();
+    resolvePing('PONG');
+    await expect(initPromise).rejects.toThrow(/closed during initialization/);
+    expect(racingRedis.isInitialized).toBe(false);
+  });
+});
+
 describe('EventCacheStore (Redis Streams + Exact Pub/Sub)', () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -838,15 +943,16 @@ describe('EventCacheStore (Redis Streams + Exact Pub/Sub)', () => {
 
   it('maintains 500-event Redis Stream window via XADD MAXLEN ~ and Last-Event-ID XRANGE replay', async () => {
     const { cmdClient, subClient } = createInProcessRedisBus();
-    const cache = new EventCacheStore({
+    const redis = new RedisConnection({
       redisClient: cmdClient,
       subscriberClient: subClient,
       keyPrefix: 'testcp',
     });
-    await cache.init();
+    await redis.init();
+    const stream = new EventCacheStore(redis);
 
     for (let i = 1; i <= 520; i++) {
-      const ev = await cache.appendEvent('s1', 'text_delta', { delta: `c${i}` }, 10_000 + i);
+      const ev = await stream.appendEvent('s1', 'text_delta', { delta: `c${i}` }, 10_000 + i);
       expect(ev.eventId).toBe(i);
     }
 
@@ -862,43 +968,45 @@ describe('EventCacheStore (Redis Streams + Exact Pub/Sub)', () => {
       expect.any(String)
     );
 
-    const retained = await cache.getEventsSince('s1', 0);
+    const retained = await stream.getEventsSince('s1', 0);
     expect(retained).toHaveLength(500);
     expect(retained[0].eventId).toBe(21);
     expect(retained[499].eventId).toBe(520);
 
-    const delta = await cache.getEventsSince('s1', 518);
+    const delta = await stream.getEventsSince('s1', 518);
     expect(delta.map((e) => e.eventId)).toEqual([519, 520]);
 
-    await cache.clearSession('s1');
-    expect(await cache.getEventsSince('s1', 0)).toEqual([]);
-    await cache.close();
+    await stream.clearSession('s1');
+    expect(await stream.getEventsSince('s1', 0)).toEqual([]);
+    await redis.close();
   });
 
   it('reference-counts exact SUBSCRIBE/UNSUBSCRIBE and tears down channel when user moves to another replica', async () => {
     const { cmdClient, subClient, subscribedChannels } = createInProcessRedisBus();
-    const cache = new EventCacheStore({
+    const redis = new RedisConnection({
       redisClient: cmdClient,
       subscriberClient: subClient,
       keyPrefix: 'cp',
     });
-    await cache.init();
+    await redis.init();
+    const stream = new EventCacheStore(redis);
 
     const received1: number[] = [];
     const received2: number[] = [];
 
-    const unsub1 = await cache.subscribeSession('sess_x', (ev) => {
+    const unsub1 = await stream.subscribeSession('sess_x', (ev) => {
       received1.push(ev.eventId);
     });
-    const unsub2 = await cache.subscribeSession('sess_x', (ev) => {
+    const unsub2 = await stream.subscribeSession('sess_x', (ev) => {
       received2.push(ev.eventId);
     });
 
-    // SUBSCRIBE called only once for 2 local tabs
+    // SUBSCRIBE called only once for 2 local tabs; single message listener bound
     expect(subClient.subscribe).toHaveBeenCalledTimes(1);
+    expect(subClient.on).toHaveBeenCalledTimes(1);
     expect(subscribedChannels.has('cp:live:sess_x')).toBe(true);
 
-    await cache.appendEvent('sess_x', 'text_delta', { delta: 'hi' });
+    await stream.appendEvent('sess_x', 'text_delta', { delta: 'hi' });
     expect(received1).toEqual([1]);
     expect(received2).toEqual([1]);
 
@@ -911,24 +1019,25 @@ describe('EventCacheStore (Redis Streams + Exact Pub/Sub)', () => {
     await unsub2(); // idempotent
     expect(subClient.unsubscribe).toHaveBeenCalledWith('cp:live:sess_x');
     expect(subscribedChannels.has('cp:live:sess_x')).toBe(false);
-    expect(cache.getSubscribedChannelCount()).toBe(0);
+    expect(stream.getSubscribedChannelCount()).toBe(0);
 
-    await cache.close();
+    await redis.close();
   });
 
   it('catches up via Stream without duplicates, skips Stream lookups on sequential live delivery, and fills gaps', async () => {
     const { cmdClient, subClient } = createInProcessRedisBus();
-    const cache = new EventCacheStore({
+    const redis = new RedisConnection({
       redisClient: cmdClient,
       subscriberClient: subClient,
     });
-    await cache.init();
+    await redis.init();
+    const stream = new EventCacheStore(redis);
 
-    await cache.appendEvent('s_live', 'text_delta', { delta: '1' });
-    await cache.appendEvent('s_live', 'text_delta', { delta: '2' });
+    await stream.appendEvent('s_live', 'text_delta', { delta: '1' });
+    await stream.appendEvent('s_live', 'text_delta', { delta: '2' });
 
     const seen: number[] = [];
-    const unsub = await cache.subscribeSessionWithCatchUp('s_live', 1, (ev) => {
+    const unsub = await stream.subscribeSessionWithCatchUp('s_live', 1, (ev) => {
       seen.push(ev.eventId);
     });
 
@@ -937,7 +1046,7 @@ describe('EventCacheStore (Redis Streams + Exact Pub/Sub)', () => {
     const xrangeCallsAfterCatchup = (cmdClient.xrange as ReturnType<typeof vi.fn>).mock.calls.length;
 
     // Sequential live event (eventId 3) -> 0 Stream XRANGE lookups!
-    await cache.appendEvent('s_live', 'text_delta', { delta: '3' });
+    await stream.appendEvent('s_live', 'text_delta', { delta: '3' });
     expect(seen).toEqual([2, 3]);
     expect((cmdClient.xrange as ReturnType<typeof vi.fn>).mock.calls.length).toBe(
       xrangeCallsAfterCatchup
@@ -953,7 +1062,7 @@ describe('EventCacheStore (Redis Streams + Exact Pub/Sub)', () => {
       payload: { delta: '4' },
     });
     await cmdClient.xadd('codepilot:session:s_live:stream', 'MAXLEN', '~', '500', '*', 'eventId', '4', 'data', missedEnv);
-    await cache.appendEvent('s_live', 'text_delta', { delta: '5' });
+    await stream.appendEvent('s_live', 'text_delta', { delta: '5' });
 
     // Wait async queue flush
     await new Promise((r) => setTimeout(r, 10));
@@ -963,76 +1072,32 @@ describe('EventCacheStore (Redis Streams + Exact Pub/Sub)', () => {
     );
 
     await unsub();
-    await cache.close();
-  });
-
-  it('enforces session concurrency lock exclusivity, Lua token validation, and TTL expiry', async () => {
-    vi.useFakeTimers();
-    const { cmdClient, subClient } = createInProcessRedisBus();
-    const cache = new EventCacheStore({ redisClient: cmdClient, subscriberClient: subClient });
-    await cache.init();
-
-    const token1 = await cache.acquireSessionLock('sess_lock', 1000);
-    expect(token1).toBeTruthy();
-    expect(await cache.acquireSessionLock('sess_lock', 1000)).toBeNull();
-
-    expect(await cache.releaseSessionLock('sess_lock', 'wrong-token')).toBe(false);
-    expect(await cache.releaseSessionLock('sess_lock', token1!)).toBe(true);
-
-    const token2 = await cache.acquireSessionLock('sess_lock', 1000);
-    await vi.advanceTimersByTimeAsync(1001);
-    const token3 = await cache.acquireSessionLock('sess_lock', 1000);
-    expect(token3).toBeTruthy();
-    expect(token3).not.toBe(token2);
-    await cache.close();
-  });
-
-  it('alerts and fails fatally on startup when REDIS_URL is empty or ping fails', async () => {
-    const emptyAlerts: string[] = [];
-    const emptyCache = new EventCacheStore({
-      redisUrl: '',
-      onAlert: (msg) => emptyAlerts.push(msg),
-    });
-    await expect(emptyCache.init()).rejects.toThrow(/FATAL: REDIS_URL is required/);
-    expect(emptyAlerts[0]).toContain('[ALERT][Redis]');
-
-    const pingAlerts: string[] = [];
-    const failingCmd = {
-      ping: vi.fn(async () => {
-        throw new Error('ECONNREFUSED');
-      }),
-    } as unknown as RedisCommandClientLike;
-
-    const failingCache = new EventCacheStore({
-      redisClient: failingCmd,
-      onAlert: (msg) => pingAlerts.push(msg),
-    });
-    await expect(failingCache.init()).rejects.toThrow(/FATAL: Failed to connect to Redis/);
-    expect(pingAlerts[0]).toContain('[ALERT][Redis]');
+    await redis.close();
   });
 
   it('rolls back local listener state on subscribe failure and keeps catch-up ordering & queue error recovery', async () => {
     const { cmdClient, subClient } = createInProcessRedisBus();
     const alerts: string[] = [];
-    const cache = new EventCacheStore({
+    const redis = new RedisConnection({
       redisClient: cmdClient,
       subscriberClient: subClient,
       onAlert: (msg) => alerts.push(msg),
     });
-    await cache.init();
+    await redis.init();
+    const stream = new EventCacheStore(redis);
 
     // 1. subscribeSession rolls back channelListeners on failure so subsequent retry succeeds
     const origSub = subClient.subscribe as ReturnType<typeof vi.fn>;
     origSub.mockRejectedValueOnce(new Error('subscribe failed'));
-    await expect(cache.subscribeSession('s_retry', () => {})).rejects.toThrow('subscribe failed');
-    expect(cache.getSubscribedChannelCount()).toBe(0);
+    await expect(stream.subscribeSession('s_retry', () => {})).rejects.toThrow('subscribe failed');
+    expect(stream.getSubscribedChannelCount()).toBe(0);
 
-    const unsubRetry = await cache.subscribeSession('s_retry', () => {});
-    expect(cache.getSubscribedChannelCount()).toBe(1);
+    const unsubRetry = await stream.subscribeSession('s_retry', () => {});
+    expect(stream.getSubscribedChannelCount()).toBe(1);
     await unsubRetry();
 
     // 2. Live event arriving while buffered events drain must NOT overtake buffered events
-    await cache.appendEvent('s_order', 'text_delta', { delta: '1' });
+    await stream.appendEvent('s_order', 'text_delta', { delta: '1' });
     let releaseFirstBuffered!: () => void;
     const firstBufferedGate = new Promise<void>((resolve) => {
       releaseFirstBuffered = resolve;
@@ -1041,7 +1106,7 @@ describe('EventCacheStore (Redis Streams + Exact Pub/Sub)', () => {
     const origXrange = cmdClient.xrange as ReturnType<typeof vi.fn>;
     origXrange.mockImplementationOnce(async () => {
       // Simulate event 2 arriving via Pub/Sub while catch-up is still in progress
-      await cache.appendEvent('s_order', 'text_delta', { delta: '2' });
+      await stream.appendEvent('s_order', 'text_delta', { delta: '2' });
       return [
         [
           '1-0',
@@ -1060,7 +1125,7 @@ describe('EventCacheStore (Redis Streams + Exact Pub/Sub)', () => {
     });
 
     const delivered: number[] = [];
-    const catchUpPromise = cache.subscribeSessionWithCatchUp('s_order', 0, async (ev) => {
+    const catchUpPromise = stream.subscribeSessionWithCatchUp('s_order', 0, async (ev) => {
       if (ev.eventId === 2 && delivered.length === 1) {
         // Pause during buffered event 2 while live event 3 arrives
         await firstBufferedGate;
@@ -1069,7 +1134,7 @@ describe('EventCacheStore (Redis Streams + Exact Pub/Sub)', () => {
     });
 
     await new Promise((r) => setTimeout(r, 10));
-    await cache.appendEvent('s_order', 'text_delta', { delta: '3' });
+    await stream.appendEvent('s_order', 'text_delta', { delta: '3' });
     releaseFirstBuffered();
 
     const unsubOrder = await catchUpPromise;
@@ -1079,21 +1144,146 @@ describe('EventCacheStore (Redis Streams + Exact Pub/Sub)', () => {
 
     // 3. Throwing listener on event N does not poison queue for event N+1
     const recovered: number[] = [];
-    const unsubQueue = await cache.subscribeSessionWithCatchUp('s_queue', 0, (ev) => {
+    const unsubQueue = await stream.subscribeSessionWithCatchUp('s_queue', 0, (ev) => {
       if (ev.eventId === 1) {
         throw new Error('transient downstream error');
       }
       recovered.push(ev.eventId);
     });
 
-    await cache.appendEvent('s_queue', 'text_delta', { delta: 'bad' });
-    await cache.appendEvent('s_queue', 'text_delta', { delta: 'good' });
+    await stream.appendEvent('s_queue', 'text_delta', { delta: 'bad' });
+    await stream.appendEvent('s_queue', 'text_delta', { delta: 'good' });
     await new Promise((r) => setTimeout(r, 10));
 
     expect(recovered).toEqual([2]);
     expect(alerts.some((a) => a.includes('SSE listener error'))).toBe(true);
 
     await unsubQueue();
-    await cache.close();
+    await redis.close();
+  });
+});
+
+describe('SessionLockManager (redlock-universal)', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('enforces exclusive session lock via withSessionLock, supports contention & re-acquisition after release/throw', async () => {
+    const { cmdClient, subClient } = createInProcessRedisBus();
+    const redis = new RedisConnection({ redisClient: cmdClient, subscriberClient: subClient });
+    await redis.init();
+    const locks = new SessionLockManager(redis);
+
+    let gateResolve!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      gateResolve = resolve;
+    });
+
+    const firstRun = locks.withSessionLock('sess_1', async (signal) => {
+      expect(signal.aborted).toBe(false);
+      // Competing replica gets { acquired: false } fail-fast
+      const contender = await locks.withSessionLock('sess_1', async () => 'should-not-run');
+      expect(contender).toEqual({ acquired: false });
+      gateResolve();
+      return 'first-done';
+    });
+
+    await gate;
+    expect(await firstRun).toEqual({ acquired: true, value: 'first-done' });
+
+    // Lock released even when fn throws, and next acquirer succeeds
+    await expect(
+      locks.withSessionLock('sess_1', async () => {
+        throw new Error('turn crashed');
+      })
+    ).rejects.toThrow('turn crashed');
+
+    const thirdRun = await locks.withSessionLock('sess_1', async () => 'recovered');
+    expect(thirdRun).toEqual({ acquired: true, value: 'recovered' });
+
+    await redis.close();
+  });
+
+  it('auto-extends TTL past initial expiry and aborts signal when lock ownership is lost externally', async () => {
+    vi.useFakeTimers();
+    const { cmdClient, subClient } = createInProcessRedisBus();
+    const redis = new RedisConnection({ redisClient: cmdClient, subscriberClient: subClient });
+    await redis.init();
+    const locks = new SessionLockManager(redis);
+
+    // 1. Auto-extension keeps lock held past initial 5000ms TTL (extends at 80% -> 4000ms)
+    let finishExt!: () => void;
+    const extDone = new Promise<void>((resolve) => {
+      finishExt = resolve;
+    });
+
+    let capturedSignal!: AbortSignal;
+    const heldPromise = locks.withSessionLock(
+      'sess_ext',
+      async (signal) => {
+        capturedSignal = signal;
+        await extDone;
+        return !signal.aborted;
+      },
+      { ttlMs: 5000 }
+    );
+
+    // Let lock.acquire() resolve before advancing fake timers
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(4000);
+    await vi.advanceTimersByTimeAsync(4000);
+
+    expect(capturedSignal.aborted).toBe(false);
+    // Competing acquirer still blocked at t=8000ms (> 5000ms initial TTL)
+    expect(
+      await locks.withSessionLock('sess_ext', async () => 'blocked', { ttlMs: 5000 })
+    ).toEqual({ acquired: false });
+
+    finishExt();
+    expect(await heldPromise).toEqual({ acquired: true, value: true });
+
+    // 2. External deletion (stolen/expired) causes redlock-universal extension to abort AbortSignal
+    let finishLoss!: () => void;
+    const lossDone = new Promise<void>((resolve) => {
+      finishLoss = resolve;
+    });
+    let lossSignal!: AbortSignal;
+    const lossPromise = locks.withSessionLock(
+      'sess_loss',
+      async (signal) => {
+        lossSignal = signal;
+        await lossDone;
+        return signal.aborted;
+      },
+      { ttlMs: 5000 }
+    );
+
+    await vi.advanceTimersByTimeAsync(0);
+    await cmdClient.del(locks.lockKey('sess_loss'));
+    await vi.advanceTimersByTimeAsync(4000);
+
+    expect(lossSignal.aborted).toBe(true);
+    finishLoss();
+    expect(await lossPromise).toEqual({ acquired: true, value: true });
+
+    await redis.close();
+  });
+
+  it('surfaces Redis outages during lock acquisition rather than misclassifying them as contention', async () => {
+    const { cmdClient, subClient } = createInProcessRedisBus();
+    const redis = new RedisConnection({ redisClient: cmdClient, subscriberClient: subClient });
+    await redis.init();
+    const locks = new SessionLockManager(redis);
+
+    const setMock = cmdClient.set as ReturnType<typeof vi.fn>;
+    setMock.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+
+    await expect(locks.withSessionLock('sess_down', async () => 'x')).rejects.toThrow();
+    await expect(locks.withSessionLock('sess_down', async () => 'ok')).resolves.toEqual({
+      acquired: true,
+      value: 'ok',
+    });
+
+    await redis.close();
   });
 });

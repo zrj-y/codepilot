@@ -24,14 +24,24 @@ export {
 } from './repositories/task-node-repo.js';
 export { TaskRepository, type InsertTaskInput } from './repositories/task-repo.js';
 export {
+  DEFAULT_REDIS_URL,
+  RedisConnection,
+  type RedisCommandClientLike,
+  type RedisConnectionOptions,
+  type RedisSubscriberClientLike,
+} from './redis.js';
+export {
+  DEFAULT_LOCK_TTL_MS,
+  SessionLockManager,
+  type SessionLockManagerOptions,
+  type SessionLockOptions,
+  type SessionLockRunResult,
+} from './session-lock.js';
+export {
   DEFAULT_EVENT_WINDOW_SIZE,
   DEFAULT_KEY_TTL_SECONDS,
-  DEFAULT_LOCK_TTL_MS,
-  DEFAULT_REDIS_URL,
   EventCacheStore,
   type EventCacheOptions,
-  type RedisCommandClientLike,
-  type RedisSubscriberClientLike,
   type SessionEventListener,
 } from './event-cache.js';
 export type {

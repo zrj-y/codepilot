@@ -346,6 +346,81 @@ export class HardenedDockerSandbox {
     return this.containerId;
   }
 
+  /**
+   * Detaches local container references and clears the idle timer without stopping
+   * or removing the remote Docker container (safe for stateless request-scoped wrappers).
+   */
+  public detach(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    this.container = null;
+    this.containerId = null;
+  }
+
+  /**
+   * Attaches this sandbox instance to an existing running container (used by stateless replicas).
+   * Verifies runtime state and managed session labels so stale or cross-session containers are rejected.
+   */
+  public async attach(containerId: string): Promise<boolean> {
+    if (this.destroyed) {
+      throw new Error('Cannot attach to a destroyed sandbox');
+    }
+    const normalizedId = containerId.trim();
+    if (!normalizedId) {
+      return false;
+    }
+    if (this.container && this.containerId && this.containerId !== normalizedId) {
+      throw new Error(
+        `Sandbox is already bound to container ${this.containerId}; cannot attach to ${normalizedId}`
+      );
+    }
+
+    const container = this.docker.getContainer(normalizedId);
+    let info: Docker.ContainerInspectInfo;
+    try {
+      info = await container.inspect();
+    } catch (err) {
+      if (isDockerNotFoundError(err)) {
+        if (this.containerId === normalizedId) {
+          this.detach();
+        }
+        return false;
+      }
+      throw err;
+    }
+
+    if (this.destroyed) {
+      throw new Error('Cannot attach to a destroyed sandbox');
+    }
+    if (this.container && this.containerId && this.containerId !== normalizedId) {
+      throw new Error(
+        `Sandbox is already bound to container ${this.containerId}; cannot attach to ${normalizedId}`
+      );
+    }
+
+    if (info?.State?.Running !== true) {
+      if (this.containerId === normalizedId) {
+        this.detach();
+      }
+      return false;
+    }
+
+    const labels = info?.Config?.Labels;
+    if (
+      labels?.['codepilot.managed'] !== 'true' ||
+      labels?.['codepilot.session_id'] !== this.sessionId
+    ) {
+      return false;
+    }
+
+    this.container = container;
+    this.containerId = normalizedId;
+    this.touchIdleTimer();
+    return true;
+  }
+
   private ensureRunningContainer(): Docker.Container {
     if (this.destroyed) {
       throw new Error('Sandbox has been destroyed');

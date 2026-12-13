@@ -138,17 +138,19 @@ describe('createSecurityExtension (stateless durable suspension)', () => {
     let handler:
       | ((event: ToolCallEvent) => Promise<ToolCallEventResult | undefined>)
       | undefined;
+    let onAgentStart: (() => void) | undefined;
 
     const mockPi = {
       on: vi.fn((eventName: string, fn: any) => {
         if (eventName === 'tool_call') handler = fn;
+        if (eventName === 'agent_start') onAgentStart = fn;
         return () => {};
       }),
     } as unknown as ExtensionAPI;
 
     built.extension(mockPi);
     if (!handler) throw new Error('tool_call handler was not registered');
-    return { handler };
+    return { handler, onAgentStart };
   }
 
   it('persists high-risk metadata via onHighRiskIntercept and immediately returns block + terminate', async () => {
@@ -182,6 +184,87 @@ describe('createSecurityExtension (stateless durable suspension)', () => {
       terminate: true,
       reason: expect.stringMatching(new RegExp(`^WAITING_APPROVAL:${intercepted[0].approvalId}:`)),
     });
+  });
+
+  it('blocks concurrent or subsequent safe tool calls after high-risk pause and resets on agent_start', async () => {
+    let resolveIntercept!: () => void;
+    const interceptGate = new Promise<void>((resolve) => {
+      resolveIntercept = resolve;
+    });
+    const intercepted: PendingApprovalPayload[] = [];
+    const { handler, onAgentStart } = mountExtension({
+      generateApprovalId: () => 'appr_fixed_123',
+      onHighRiskIntercept: async (pending) => {
+        intercepted.push(pending);
+        await interceptGate;
+      },
+    });
+
+    // Trigger high-risk tool call whose async persistence is still pending
+    const highRiskPromise = handler(makeBashEvent('git push origin main', 'tc_push'));
+    // Concurrent safe tool call waits for in-flight intercept, then sees persisted pause and blocks without calling intercept again
+    const concurrentSafePromise = handler(makeBashEvent('pytest -q', 'tc_test'));
+
+    await Promise.resolve();
+    expect(intercepted).toHaveLength(1);
+
+    resolveIntercept();
+    const [highRiskRes, concurrentSafeRes] = await Promise.all([
+      highRiskPromise,
+      concurrentSafePromise,
+    ]);
+    expect(highRiskRes).toEqual({
+      block: true,
+      terminate: true,
+      reason:
+        'WAITING_APPROVAL:appr_fixed_123:Pushing commits to a remote repository (git push) requires human approval.',
+    });
+    expect(concurrentSafeRes).toEqual({
+      block: true,
+      terminate: true,
+      reason: 'WAITING_APPROVAL:appr_fixed_123:Session paused awaiting human approval.',
+    });
+    expect(intercepted).toHaveLength(1);
+
+    // Subsequent tool call in the same paused run stays blocked
+    const followUp = await handler(makeWriteEvent('src/a.ts', 'hello'));
+    expect(followUp).toEqual({
+      block: true,
+      terminate: true,
+      reason: 'WAITING_APPROVAL:appr_fixed_123:Session paused awaiting human approval.',
+    });
+
+    // New agent run clears the pause guard
+    onAgentStart?.();
+    const nextRunSafe = await handler(makeBashEvent('pytest -q', 'tc_test_2'));
+    expect(nextRunSafe).toBeUndefined();
+  });
+
+  it('serializes concurrent calls on in-flight intercept and never leaks phantom approvalId if intercept rejects', async () => {
+    let rejectIntercept!: (err: Error) => void;
+    const { handler } = mountExtension({
+      generateApprovalId: () => 'appr_fail_999',
+      onHighRiskIntercept: () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectIntercept = reject;
+        }),
+    });
+
+    const failingCall = handler(makeBashEvent('rm -rf /tmp/x', 'tc_rm'));
+    let concurrentSettled = false;
+    const concurrentSafePromise = handler(makeBashEvent('ls -la', 'tc_ls')).then((res) => {
+      concurrentSettled = true;
+      return res;
+    });
+
+    await Promise.resolve();
+    expect(concurrentSettled).toBe(false);
+
+    rejectIntercept(new Error('DB write failed'));
+    await expect(failingCall).rejects.toThrow('DB write failed');
+    // Concurrent safe call wakes up after failed intercept and proceeds without phantom WAITING_APPROVAL
+    await expect(concurrentSafePromise).resolves.toBeUndefined();
+    expect(await handler(makeBashEvent('pytest -q', 'tc_safe_after_fail'))).toBeUndefined();
   });
 
   it('allows safe tool calls immediately without calling onHighRiskIntercept', async () => {

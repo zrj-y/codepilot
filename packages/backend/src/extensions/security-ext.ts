@@ -40,6 +40,7 @@ export interface SecurityRule {
 export interface SecurityExtensionOptions {
   onHighRiskIntercept?: (pending: PendingApprovalPayload) => void | Promise<void>;
   customRules?: SecurityRule[];
+  generateApprovalId?: () => string;
 }
 
 function formatArgsForDisplay(input: unknown, maxLen = 1000): string {
@@ -186,14 +187,37 @@ export function assessToolCallRisk(
 export function createSecurityExtension(options: SecurityExtensionOptions = {}): {
   extension: ExtensionFactory;
 } {
+  const nextApprovalId =
+    options.generateApprovalId ?? (() => `appr_${randomUUID().replace(/-/g, '').slice(0, 12)}`);
+
   const extension: ExtensionFactory = (pi: ExtensionAPI) => {
+    let pausedApprovalId: string | null = null;
+    let pendingIntercept: Promise<void> | null = null;
+
+    pi.on('agent_start', () => {
+      pausedApprovalId = null;
+      pendingIntercept = null;
+    });
+
     pi.on('tool_call', async (event: ToolCallEvent): Promise<ToolCallEventResult | undefined> => {
+      while (pendingIntercept !== null) {
+        await pendingIntercept.catch(() => undefined);
+      }
+
+      if (pausedApprovalId !== null) {
+        return {
+          block: true,
+          terminate: true,
+          reason: `WAITING_APPROVAL:${pausedApprovalId}:Session paused awaiting human approval.`,
+        };
+      }
+
       const assessment = assessToolCallRisk(event, options.customRules);
       if (!assessment) {
         return undefined;
       }
 
-      const approvalId = `appr_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      const approvalId = nextApprovalId();
       const toolArgs =
         event.input && typeof event.input === 'object'
           ? ({ ...event.input } as Record<string, unknown>)
@@ -210,7 +234,19 @@ export function createSecurityExtension(options: SecurityExtensionOptions = {}):
         ruleId: assessment.ruleId,
       };
 
-      await options.onHighRiskIntercept?.(pending);
+      const interceptPromise = (async () => {
+        await options.onHighRiskIntercept?.(pending);
+        pausedApprovalId = approvalId;
+      })();
+      pendingIntercept = interceptPromise;
+
+      try {
+        await interceptPromise;
+      } finally {
+        if (pendingIntercept === interceptPromise) {
+          pendingIntercept = null;
+        }
+      }
 
       return {
         block: true,

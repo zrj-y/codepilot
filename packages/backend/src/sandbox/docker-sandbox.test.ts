@@ -325,4 +325,147 @@ describe('HardenedDockerSandbox', () => {
     expect(capturedCmd[capturedCmd.length - 1]).toContain("'\\''");
     expect(capturedCmd[capturedCmd.length - 1]).toContain("sys.argv[1]");
   });
+
+  it('attaches to running managed containers matching sessionId and rejects missing, stopped, or mismatched ones', async () => {
+    vi.useFakeTimers();
+
+    const inspectRunning = vi.fn().mockResolvedValue({
+      State: { Running: true },
+      Config: {
+        Labels: {
+          'codepilot.managed': 'true',
+          'codepilot.session_id': 'sess_attach',
+        },
+      },
+    });
+    const execMock = vi.fn().mockResolvedValue({
+      start: async () => {
+        const s = new PassThrough();
+        queueMicrotask(() => {
+          s.write('attached-ok');
+          s.end();
+        });
+        return s;
+      },
+      inspect: async () => ({ ExitCode: 0 }),
+    });
+    const stopMock = vi.fn().mockResolvedValue(undefined);
+    const removeMock = vi.fn().mockResolvedValue(undefined);
+
+    const inspectById: Record<string, ReturnType<typeof vi.fn>> = {
+      ctr_running: inspectRunning,
+      ctr_stopped: vi.fn().mockResolvedValue({ State: { Running: false } }),
+      ctr_missing: vi.fn().mockRejectedValue(Object.assign(new Error('not found'), { statusCode: 404 })),
+      ctr_unlabeled: vi.fn().mockResolvedValue({ State: { Running: true } }),
+      ctr_other_sess: vi.fn().mockResolvedValue({
+        State: { Running: true },
+        Config: {
+          Labels: {
+            'codepilot.managed': 'true',
+            'codepilot.session_id': 'other_session',
+          },
+        },
+      }),
+      ctr_daemon_err: vi
+        .fn()
+        .mockRejectedValue(Object.assign(new Error('daemon unavailable'), { statusCode: 500 })),
+    };
+
+    const mockDocker = {
+      getContainer: vi.fn((id: string) => ({
+        inspect: inspectById[id],
+        exec: execMock,
+        stop: stopMock,
+        remove: removeMock,
+      })),
+      modem: {
+        demuxStream: (src: Readable, out: PassThrough) => {
+          src.pipe(out, { end: false });
+        },
+      },
+    } as unknown as Docker;
+
+    const onIdleDestroy = vi.fn();
+    const sandbox = new HardenedDockerSandbox({
+      sessionId: 'sess_attach',
+      runtime: 'runc',
+      docker: mockDocker,
+      idleTimeoutMs: 5000,
+      onIdleDestroy,
+    });
+
+    expect(await sandbox.attach('')).toBe(false);
+    expect(await sandbox.attach('ctr_missing')).toBe(false);
+    expect(await sandbox.attach('ctr_stopped')).toBe(false);
+    expect(await sandbox.attach('ctr_unlabeled')).toBe(false);
+    expect(await sandbox.attach('ctr_other_sess')).toBe(false);
+    await expect(sandbox.attach('ctr_daemon_err')).rejects.toThrow('daemon unavailable');
+
+    expect(await sandbox.attach('ctr_running')).toBe(true);
+    expect(sandbox.id).toBe('ctr_running');
+
+    // Accepts whitespace-padded id matching the already-bound normalized id
+    expect(await sandbox.attach(' ctr_running ')).toBe(true);
+    expect(sandbox.id).toBe('ctr_running');
+
+    // Rejects binding to a different container while already attached
+    await expect(sandbox.attach('ctr_other')).rejects.toThrow(/already bound/);
+
+    // Operations work on attached container
+    const res = await sandbox.exec('echo attached-ok');
+    expect(res.stdout).toBe('attached-ok');
+
+    // Re-attaching same container after remote stop clears local handle and timer cleanly
+    inspectRunning.mockResolvedValueOnce({ State: { Running: false } });
+    expect(await sandbox.attach('ctr_running')).toBe(false);
+    expect(sandbox.id).toBeNull();
+
+    // Re-attach then detach: stops local idle timer without stopping/removing remote container
+    expect(await sandbox.attach('ctr_running')).toBe(true);
+    sandbox.detach();
+    expect(sandbox.id).toBeNull();
+    expect(sandbox.isDestroyed).toBe(false);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(stopMock).not.toHaveBeenCalled();
+    expect(removeMock).not.toHaveBeenCalled();
+    expect(onIdleDestroy).not.toHaveBeenCalled();
+
+    // Race: destroy() called while inspect() is in-flight rejects late attach binding
+    let resolveSlowInspect!: (val: unknown) => void;
+    inspectRunning.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSlowInspect = resolve;
+        })
+    );
+    const racingAttach = sandbox.attach('ctr_running');
+    await sandbox.destroy();
+    resolveSlowInspect({
+      State: { Running: true },
+      Config: {
+        Labels: {
+          'codepilot.managed': 'true',
+          'codepilot.session_id': 'sess_attach',
+        },
+      },
+    });
+    await expect(racingAttach).rejects.toThrow(/destroyed sandbox/);
+
+    // Fresh sandbox attaches and triggers idle destroy after inactivity
+    const idleSandbox = new HardenedDockerSandbox({
+      sessionId: 'sess_attach',
+      runtime: 'runc',
+      docker: mockDocker,
+      idleTimeoutMs: 5000,
+      onIdleDestroy,
+    });
+    expect(await idleSandbox.attach('ctr_running')).toBe(true);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(idleSandbox.isDestroyed).toBe(true);
+    expect(onIdleDestroy).toHaveBeenCalledWith('ctr_running');
+
+    // Destroyed sandbox refuses attach
+    await expect(idleSandbox.attach('ctr_running')).rejects.toThrow(/destroyed sandbox/);
+    vi.useRealTimers();
+  });
 });
