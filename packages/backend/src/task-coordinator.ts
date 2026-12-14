@@ -9,6 +9,7 @@ import type {
 } from './context-manager.js';
 import { DEFAULT_MAX_SNAPSHOT_BYTES, WORKSPACE_ROOT } from './sandbox/docker-sandbox.js';
 import {
+  SandboxRepository,
   sessions as sessionsTable,
   type ApprovalDecision,
   type Database,
@@ -17,6 +18,7 @@ import {
   type MessageRepository,
   type MessageRole,
   type ResolveWaitingNodeOutcome,
+  type SandboxRecord,
   type SessionContextEntryRecord,
   type SessionRecord,
   type SessionRepository,
@@ -80,6 +82,7 @@ export class MessageConflictError extends Error {
 export interface TaskCoordinatorOptions {
   db: Database;
   sessions: SessionRepository;
+  sandboxes?: SandboxRepository;
   tasks: TaskRepository;
   taskNodes: TaskNodeRepository;
   messages: MessageRepository;
@@ -251,9 +254,78 @@ export interface RecordApprovalOutcomeResult {
   snapshot: WorkspaceSnapshotRecord | null;
 }
 
+export interface ActivateSandboxInput {
+  sessionId: string;
+  sandboxId: string;
+  /**
+   * Expected currently `ACTIVE` sandbox ID (CAS guard):
+   * - `undefined`: allows activating a `CREATING` session (`CREATING -> READY`) or a `READY`
+   *   session with no currently `ACTIVE` sandbox.
+   * - `null`: requires a `READY` session with no currently `ACTIVE` sandbox.
+   * - `string`: requires a `READY` session whose `ACTIVE` sandbox equals `expectedActiveSandboxId`
+   *   (atomically transitioned `ACTIVE -> RECLAIMING` before inserting the new `ACTIVE` row).
+   */
+  expectedActiveSandboxId?: string | null;
+  /** Optional initial workspace snapshot persisted atomically in the same transaction. */
+  initialSnapshot?: Buffer;
+  now?: number;
+}
+
+export type ActivateSandboxResult =
+  | {
+      status: 'activated';
+      session: SessionRecord;
+      sandbox: SandboxRecord;
+      replacedSandbox: SandboxRecord | null;
+      snapshot: WorkspaceSnapshotRecord | null;
+    }
+  | {
+      status: 'conflict';
+      session: SessionRecord;
+      activeSandbox: SandboxRecord | null;
+    };
+
+export type BeginReclaimIdleSandboxInput =
+  | {
+      sessionId: string;
+      sandboxId: string;
+      /** Sandbox must still have `lastActiveAt <= idleCutoffMs` inside the locked PG transaction. */
+      idleCutoffMs: number;
+      /** Live container reclamation: requires a fresh workspace snapshot to avoid silent data loss. */
+      mode: 'live';
+      workspaceSnapshot: Buffer;
+      now?: number;
+    }
+  | {
+      sessionId: string;
+      sandboxId: string;
+      /** Sandbox must still have `lastActiveAt <= idleCutoffMs` inside the locked PG transaction. */
+      idleCutoffMs: number;
+      /** Confirmed dead/missing container cleanup: preserves any existing snapshot untouched. */
+      mode: 'dead';
+      now?: number;
+    };
+
+export type BeginReclaimIdleSandboxResult =
+  | {
+      status: 'reclaiming';
+      sandbox: SandboxRecord;
+      snapshot: WorkspaceSnapshotRecord | null;
+    }
+  | {
+      status: 'skipped';
+      reason:
+        | 'session_not_ready'
+        | 'sandbox_not_active'
+        | 'sandbox_still_active'
+        | 'task_running';
+    };
+
 export interface DestroySessionResult {
   session: SessionRecord;
   previousSandboxId: string | null;
+  /** All sandboxes belonging to this session that still need Docker teardown (`status = 'RECLAIMING'`). */
+  reclaimingSandboxes: SandboxRecord[];
   cancelledTask: TaskRecord | null;
   cancelledNodes: TaskNodeRecord[];
 }
@@ -275,6 +347,7 @@ function generateId(prefix: string): string {
 export class TaskCoordinator {
   private readonly db: Database;
   private readonly sessions: SessionRepository;
+  private readonly sandboxes: SandboxRepository;
   private readonly tasks: TaskRepository;
   private readonly taskNodes: TaskNodeRepository;
   private readonly messages: MessageRepository;
@@ -285,6 +358,7 @@ export class TaskCoordinator {
   constructor(options: TaskCoordinatorOptions) {
     this.db = options.db;
     this.sessions = options.sessions;
+    this.sandboxes = options.sandboxes ?? new SandboxRepository(options.db);
     this.tasks = options.tasks;
     this.taskNodes = options.taskNodes;
     this.messages = options.messages;
@@ -447,6 +521,242 @@ export class TaskCoordinator {
     );
   }
 
+  /**
+   * Atomically activates a Docker sandbox for `sessionId` under the `sessions` root row lock:
+   * - On a `CREATING` session (with `expectedActiveSandboxId === undefined`): transitions
+   *   `CREATING -> READY`, inserts the `ACTIVE` row in `sandboxes`, and optionally persists
+   *   `initialSnapshot`.
+   * - On a `READY` session: enforces CAS against `expectedActiveSandboxId` (`null`/`undefined`
+   *   requires no currently `ACTIVE` sandbox; a `string` transitions that matching `ACTIVE`
+   *   sandbox to `RECLAIMING` before inserting the new `ACTIVE` row).
+   */
+  public async activateSandbox(input: ActivateSandboxInput): Promise<ActivateSandboxResult> {
+    this.assertSnapshotSize(input.sessionId, input.initialSnapshot);
+    const ts = input.now ?? Date.now();
+
+    return this.withLockedSession(input.sessionId, async (tx, session) => {
+      if (!session || session.status === 'DESTROYED') {
+        throw new TaskStateTransitionError(
+          input.sessionId,
+          `Cannot activate sandbox "${input.sandboxId}": session "${input.sessionId}" is missing or destroyed.`
+        );
+      }
+
+      const currentActive = await this.sandboxes.findActiveBySession(input.sessionId, tx);
+      const currentActiveId = currentActive?.id ?? null;
+      if (session.sandboxId !== currentActiveId) {
+        throw new TaskStateTransitionError(
+          input.sessionId,
+          `Cannot activate sandbox "${input.sandboxId}": sessions.sandbox_id ("${session.sandboxId ?? 'null'}") is out of sync with active sandbox row ("${currentActiveId ?? 'null'}").`
+        );
+      }
+
+      if (session.status === 'CREATING') {
+        if (input.expectedActiveSandboxId !== undefined) {
+          throw new TaskStateTransitionError(
+            input.sessionId,
+            `Cannot activate sandbox "${input.sandboxId}" on CREATING session "${input.sessionId}" with explicit expectedActiveSandboxId.`
+          );
+        }
+
+        const readySession = await this.sessions.markReady(input.sessionId, input.sandboxId, ts, tx);
+        if (!readySession) {
+          throw new TaskStateTransitionError(
+            input.sessionId,
+            `Cannot transition session "${input.sessionId}" from CREATING to READY.`
+          );
+        }
+
+        const sandbox = await this.sandboxes.insertActive(
+          {
+            id: input.sandboxId,
+            sessionId: input.sessionId,
+            lastActiveAt: ts,
+            createdAt: ts,
+            updatedAt: ts,
+          },
+          tx
+        );
+
+        const snapshot = input.initialSnapshot
+          ? await this.snapshots.upsert(
+              {
+                sessionId: input.sessionId,
+                archiveBytes: input.initialSnapshot,
+                createdAt: ts,
+                updatedAt: ts,
+              },
+              tx
+            )
+          : null;
+
+        return {
+          status: 'activated',
+          session: readySession,
+          sandbox,
+          replacedSandbox: null,
+          snapshot,
+        };
+      }
+
+      let replacedSandbox: SandboxRecord | null = null;
+      if (input.expectedActiveSandboxId === undefined || input.expectedActiveSandboxId === null) {
+        if (currentActive !== null) {
+          return {
+            status: 'conflict',
+            session,
+            activeSandbox: currentActive,
+          };
+        }
+      } else {
+        if (!currentActive || currentActive.id !== input.expectedActiveSandboxId) {
+          return {
+            status: 'conflict',
+            session,
+            activeSandbox: currentActive,
+          };
+        }
+        replacedSandbox = await this.sandboxes.markReclaiming(currentActive.id, ts, tx);
+        if (!replacedSandbox) {
+          throw new TaskStateTransitionError(
+            input.sessionId,
+            `Cannot transition active sandbox "${currentActive.id}" to RECLAIMING during replacement.`
+          );
+        }
+      }
+
+      const sandbox = await this.sandboxes.insertActive(
+        {
+          id: input.sandboxId,
+          sessionId: input.sessionId,
+          lastActiveAt: ts,
+          createdAt: ts,
+          updatedAt: ts,
+        },
+        tx
+      );
+
+      const reboundSession =
+        (await this.sessions.rebindSandbox(
+          input.sessionId,
+          input.sandboxId,
+          session.sandboxId,
+          ts,
+          tx
+        )) ?? session;
+
+      const snapshot = input.initialSnapshot
+        ? await this.snapshots.upsert(
+            {
+              sessionId: input.sessionId,
+              archiveBytes: input.initialSnapshot,
+              createdAt: ts,
+              updatedAt: ts,
+            },
+            tx
+          )
+        : null;
+
+      return {
+        status: 'activated',
+        session: reboundSession,
+        sandbox,
+        replacedSandbox,
+        snapshot,
+      };
+    });
+  }
+
+  /**
+   * Two-phase idle container reclamation gate executed atomically under the `sessions` root row lock:
+   * verifies `session.status === 'READY'`, `sandbox` is still `ACTIVE` with `lastActiveAt <= idleCutoffMs`,
+   * and no `RUNNING` task exists (preventing split-brain teardown even after Redis lock loss).
+   * Atomically persists `workspaceSnapshot` (if provided) and transitions `ACTIVE -> RECLAIMING`
+   * without touching `sessions.updated_at`.
+   */
+  public async beginReclaimIdleSandbox(
+    input: BeginReclaimIdleSandboxInput
+  ): Promise<BeginReclaimIdleSandboxResult> {
+    if (input.mode === 'live') {
+      if (!Buffer.isBuffer(input.workspaceSnapshot)) {
+        throw new TaskStateTransitionError(
+          input.sessionId,
+          `Cannot reclaim live sandbox "${input.sandboxId}" without a workspaceSnapshot Buffer.`
+        );
+      }
+      this.assertSnapshotSize(input.sessionId, input.workspaceSnapshot);
+    }
+    const ts = input.now ?? Date.now();
+
+    return this.withLockedSession(input.sessionId, async (tx, session) => {
+      if (!session || session.status !== 'READY') {
+        return { status: 'skipped', reason: 'session_not_ready' };
+      }
+
+      const activeSandbox = await this.sandboxes.findActiveBySession(input.sessionId, tx);
+      if (!activeSandbox || activeSandbox.id !== input.sandboxId) {
+        return { status: 'skipped', reason: 'sandbox_not_active' };
+      }
+
+      if (activeSandbox.lastActiveAt > input.idleCutoffMs) {
+        return { status: 'skipped', reason: 'sandbox_still_active' };
+      }
+
+      const activeTask = await this.tasks.findActiveBySession(input.sessionId, tx);
+      if (activeTask && activeTask.status === 'RUNNING') {
+        return { status: 'skipped', reason: 'task_running' };
+      }
+
+      const snapshot =
+        input.mode === 'live'
+          ? await this.snapshots.upsert(
+              {
+                sessionId: input.sessionId,
+                archiveBytes: input.workspaceSnapshot,
+                createdAt: ts,
+                updatedAt: ts,
+              },
+              tx
+            )
+          : null;
+
+      const reclaiming = await this.sandboxes.markReclaiming(activeSandbox.id, ts, tx);
+      if (!reclaiming) {
+        return { status: 'skipped', reason: 'sandbox_not_active' };
+      }
+
+      // Keep legacy `sessions.sandbox_id` in sync without bumping `sessions.updated_at`
+      await this.sessions.detachSandbox(input.sessionId, activeSandbox.id, null, tx);
+
+      return {
+        status: 'reclaiming',
+        sandbox: reclaiming,
+        snapshot,
+      };
+    });
+  }
+
+  /**
+   * Marks a `RECLAIMING` sandbox row as terminal `DESTROYED` once Docker confirms removal.
+   */
+  public async markSandboxDestroyed(
+    sandboxId: string,
+    now?: number
+  ): Promise<SandboxRecord | null> {
+    return this.sandboxes.markDestroyed(sandboxId, now ?? Date.now());
+  }
+
+  /**
+   * Monotonically advances `sandboxes.last_active_at` on an `ACTIVE` sandbox
+   * without modifying `sessions.updated_at`.
+   */
+  public async touchSandboxActivity(
+    sandboxId: string,
+    now?: number
+  ): Promise<SandboxRecord | null> {
+    return this.sandboxes.touchLastActive(sandboxId, now ?? Date.now());
+  }
+
   public async saveWorkspaceSnapshot(
     sessionId: string,
     archiveBytes: Buffer,
@@ -499,7 +809,13 @@ export class TaskCoordinator {
       if (!session || session.status === 'DESTROYED') {
         return null;
       }
-      const previousSandboxId = session.sandboxId;
+      const activeSandbox = await this.sandboxes.findActiveBySession(sessionId, tx);
+      if (activeSandbox) {
+        await this.sandboxes.markReclaiming(activeSandbox.id, ts, tx);
+      }
+      const allSessionSandboxes = await this.sandboxes.listBySession(sessionId, tx);
+      const reclaimingSandboxes = allSessionSandboxes.filter((sb) => sb.status === 'RECLAIMING');
+      const previousSandboxId = activeSandbox?.id ?? session.sandboxId;
 
       const destroyedSession = await this.sessions.markDestroyed(sessionId, ts, tx);
       if (!destroyedSession) {
@@ -542,6 +858,7 @@ export class TaskCoordinator {
       return {
         session: destroyedSession,
         previousSandboxId,
+        reclaimingSandboxes,
         cancelledTask,
         cancelledNodes,
       };
@@ -644,6 +961,8 @@ export class TaskCoordinator {
         ? await this.contextManager.persistEntry(input.sessionId, input.userContextEntry, tx)
         : null;
 
+      await this.sandboxes.touchActiveBySession(input.sessionId, ts, tx);
+
       return {
         status: 'started',
         session: claimedSession,
@@ -718,6 +1037,7 @@ export class TaskCoordinator {
       }
 
       const artifacts = await this.persistTurnArtifacts(input.sessionId, input, ts, tx);
+      await this.sandboxes.touchActiveBySession(input.sessionId, ts, tx);
 
       return {
         session: releasedSession,
@@ -803,6 +1123,7 @@ export class TaskCoordinator {
 
       const artifacts = await this.persistTurnArtifacts(input.sessionId, input, ts, tx);
       await this.sessions.touchUpdatedAt(input.sessionId, ts, tx);
+      await this.sandboxes.touchActiveBySession(input.sessionId, ts, tx);
 
       return {
         task,
@@ -874,6 +1195,7 @@ export class TaskCoordinator {
       }
 
       const artifacts = await this.persistTurnArtifacts(input.sessionId, input, ts, tx);
+      await this.sandboxes.touchActiveBySession(input.sessionId, ts, tx);
 
       return {
         session: releasedSession,
@@ -1005,6 +1327,7 @@ export class TaskCoordinator {
         : null;
 
       await this.sessions.touchUpdatedAt(input.sessionId, ts, tx);
+      await this.sandboxes.touchActiveBySession(input.sessionId, ts, tx);
 
       return {
         status: 'claimed',
@@ -1058,6 +1381,7 @@ export class TaskCoordinator {
       );
       if (persisted.length > 0) {
         await this.sessions.touchUpdatedAt(input.sessionId, ts, tx);
+        await this.sandboxes.touchActiveBySession(input.sessionId, ts, tx);
       }
       return persisted;
     });
@@ -1195,6 +1519,7 @@ export class TaskCoordinator {
         : null;
 
       await this.sessions.touchUpdatedAt(input.sessionId, ts, tx);
+      await this.sandboxes.touchActiveBySession(input.sessionId, ts, tx);
 
       return {
         approvalOutcome,

@@ -2,6 +2,7 @@ export { Database, DEFAULT_DATABASE_URL, type DatabaseOptions, type DrizzleDb } 
 export {
   bytea,
   messages,
+  sandboxes,
   SCHEMA_STATEMENTS,
   schema,
   sessionContextEntries,
@@ -12,6 +13,7 @@ export {
 } from './schema.js';
 export { ContextEntryRepository, type InsertContextEntryInput } from './repositories/context-entry-repo.js';
 export { MessageRepository, type InsertMessageInput } from './repositories/message-repo.js';
+export { SandboxRepository, type InsertSandboxInput } from './repositories/sandbox-repo.js';
 export { SessionRepository, type InsertSessionInput } from './repositories/session-repo.js';
 export { SnapshotRepository, type UpsertSnapshotInput } from './repositories/snapshot-repo.js';
 export {
@@ -53,6 +55,8 @@ export type {
   CircuitBreakerNodeOutput,
   MessageRecord,
   MessageRole,
+  SandboxRecord,
+  SandboxStatus,
   SessionContextEntryRecord,
   SessionRecord,
   SessionStatus,

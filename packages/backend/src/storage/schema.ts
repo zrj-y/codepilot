@@ -13,6 +13,7 @@ import {
 } from 'drizzle-orm/pg-core';
 import type {
   MessageRole,
+  SandboxStatus,
   SessionStatus,
   TaskNodeStatus,
   TaskNodeType,
@@ -40,6 +41,33 @@ export const sessions = pgTable('sessions', {
   createdAt: bigint('created_at', { mode: 'number' }).notNull(),
   updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
 });
+
+export const sandboxes = pgTable(
+  'sandboxes',
+  {
+    id: text('id').primaryKey(),
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    status: text('status').$type<SandboxStatus>().notNull(),
+    lastActiveAt: bigint('last_active_at', { mode: 'number' }).notNull(),
+    createdAt: bigint('created_at', { mode: 'number' }).notNull(),
+    updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
+    destroyedAt: bigint('destroyed_at', { mode: 'number' }),
+  },
+  (table) => [
+    index('idx_sandboxes_session_status').on(table.sessionId, table.status),
+    uniqueIndex('uq_sandboxes_one_active_per_session')
+      .on(table.sessionId)
+      .where(sql`${table.status} = 'ACTIVE'`),
+    index('idx_sandboxes_active_last_active')
+      .on(table.lastActiveAt)
+      .where(sql`${table.status} = 'ACTIVE'`),
+    index('idx_sandboxes_reclaiming_updated')
+      .on(table.updatedAt)
+      .where(sql`${table.status} = 'RECLAIMING'`),
+  ]
+);
 
 export const messages = pgTable(
   'messages',
@@ -141,6 +169,7 @@ export const workspaceSnapshots = pgTable('workspace_snapshots', {
 
 export const schema = {
   sessions,
+  sandboxes,
   messages,
   sessionContextEntries,
   tasks,
@@ -158,6 +187,26 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     created_at BIGINT NOT NULL,
     updated_at BIGINT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS sandboxes (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    status TEXT NOT NULL,
+    last_active_at BIGINT NOT NULL,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    destroyed_at BIGINT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_sandboxes_session_status
+    ON sandboxes (session_id, status)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_sandboxes_one_active_per_session
+    ON sandboxes (session_id)
+    WHERE status = 'ACTIVE'`,
+  `CREATE INDEX IF NOT EXISTS idx_sandboxes_active_last_active
+    ON sandboxes (last_active_at)
+    WHERE status = 'ACTIVE'`,
+  `CREATE INDEX IF NOT EXISTS idx_sandboxes_reclaiming_updated
+    ON sandboxes (updated_at)
+    WHERE status = 'RECLAIMING'`,
   `CREATE TABLE IF NOT EXISTS messages (
     seq BIGSERIAL NOT NULL,
     id TEXT PRIMARY KEY,

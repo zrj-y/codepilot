@@ -29,6 +29,18 @@ export interface SessionRecord {
   updatedAt: number;
 }
 
+export type SandboxStatus = 'ACTIVE' | 'RECLAIMING' | 'DESTROYED';
+
+export interface SandboxRecord {
+  id: string;
+  sessionId: string;
+  status: SandboxStatus;
+  lastActiveAt: number;
+  createdAt: number;
+  updatedAt: number;
+  destroyedAt: number | null;
+}
+
 export type MessageRole = 'user' | 'assistant' | 'system';
 
 export interface MessageRecord {

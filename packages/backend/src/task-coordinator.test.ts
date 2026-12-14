@@ -7,6 +7,7 @@ import {
   ContextEntryRepository,
   Database,
   MessageRepository,
+  SandboxRepository,
   SessionRepository,
   SnapshotRepository,
   TaskNodeRepository,
@@ -31,6 +32,7 @@ async function createTestHarness(options: { maxSnapshotBytes?: number } = {}) {
   await db.init();
 
   const sessions = new SessionRepository(db);
+  const sandboxes = new SandboxRepository(db);
   const tasks = new TaskRepository(db);
   const taskNodes = new TaskNodeRepository(db);
   const messages = new MessageRepository(db);
@@ -44,6 +46,7 @@ async function createTestHarness(options: { maxSnapshotBytes?: number } = {}) {
   const coordinator = new TaskCoordinator({
     db,
     sessions,
+    sandboxes,
     tasks,
     taskNodes,
     messages,
@@ -55,6 +58,7 @@ async function createTestHarness(options: { maxSnapshotBytes?: number } = {}) {
   return {
     db,
     sessions,
+    sandboxes,
     tasks,
     taskNodes,
     messages,
@@ -939,5 +943,249 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
     expect(await coordinator.recoverOrphanedRunningTask('sess_orph')).toBeNull();
     expect((await tasks.findById('task_wait'))?.status).toBe('WAITING');
     expect((await sessions.findById('sess_orph'))?.activeTaskId).toBe('task_wait');
+  });
+
+  it('manages atomic sandbox activation, replacement CAS, two-phase idle reclamation under RUNNING/activity guards, and destroySession RECLAIMING handoff', async () => {
+    const { coordinator, sessions, sandboxes, snapshots } = await createTestHarness({
+      maxSnapshotBytes: 32,
+    });
+
+    await coordinator.createSession({ id: 'sess_sb', now: 1_000 });
+
+    // 1. Initial activation transitions CREATING -> READY, creates ACTIVE sandbox, and saves initialSnapshot atomically
+    await expect(
+      coordinator.activateSandbox({
+        sessionId: 'sess_sb',
+        sandboxId: 'ctr_oversize',
+        initialSnapshot: Buffer.alloc(33),
+        now: 1_050,
+      })
+    ).rejects.toThrow(WorkspaceSnapshotSizeLimitError);
+    expect((await sessions.findById('sess_sb'))?.status).toBe('CREATING');
+
+    const activated1 = await coordinator.activateSandbox({
+      sessionId: 'sess_sb',
+      sandboxId: 'ctr_1',
+      initialSnapshot: Buffer.from('initial-tar'),
+      now: 1_100,
+    });
+    expect(activated1.status).toBe('activated');
+    if (activated1.status !== 'activated') throw new Error('expected activated');
+    expect(activated1.session.status).toBe('READY');
+    expect(activated1.sandbox.id).toBe('ctr_1');
+    expect(activated1.sandbox.status).toBe('ACTIVE');
+    expect(activated1.sandbox.lastActiveAt).toBe(1_100);
+    expect(activated1.replacedSandbox).toBeNull();
+    expect(activated1.snapshot?.archiveBytes.toString()).toBe('initial-tar');
+
+    // 2. CAS conflicts prevent duplicate activation when another container is ACTIVE
+    const conflictNull = await coordinator.activateSandbox({
+      sessionId: 'sess_sb',
+      sandboxId: 'ctr_dup',
+      expectedActiveSandboxId: null,
+      now: 1_200,
+    });
+    expect(conflictNull.status).toBe('conflict');
+    if (conflictNull.status === 'conflict') {
+      expect(conflictNull.activeSandbox?.id).toBe('ctr_1');
+    }
+
+    const conflictWrong = await coordinator.activateSandbox({
+      sessionId: 'sess_sb',
+      sandboxId: 'ctr_dup2',
+      expectedActiveSandboxId: 'ctr_other',
+      now: 1_200,
+    });
+    expect(conflictWrong.status).toBe('conflict');
+
+    // 3. Replacing a dead container atomically marks old ACTIVE -> RECLAIMING and inserts new ACTIVE
+    const replaced = await coordinator.activateSandbox({
+      sessionId: 'sess_sb',
+      sandboxId: 'ctr_2',
+      expectedActiveSandboxId: 'ctr_1',
+      now: 1_300,
+    });
+    expect(replaced.status).toBe('activated');
+    if (replaced.status !== 'activated') throw new Error('expected activated');
+    expect(replaced.sandbox.id).toBe('ctr_2');
+    expect(replaced.replacedSandbox?.id).toBe('ctr_1');
+    expect(replaced.replacedSandbox?.status).toBe('RECLAIMING');
+    expect((await sandboxes.listReclaiming()).map((s) => s.id)).toEqual(['ctr_1']);
+
+    const destroyedOld = await coordinator.markSandboxDestroyed('ctr_1', 1_350);
+    expect(destroyedOld?.status).toBe('DESTROYED');
+    expect(await sandboxes.listReclaiming()).toEqual([]);
+
+    // 4. touchSandboxActivity bumps sandboxes.lastActiveAt without touching sessions.updatedAt
+    const sessionBeforeTouch = (await sessions.findById('sess_sb'))!;
+    await coordinator.touchSandboxActivity('ctr_2', 1_500);
+    expect((await sandboxes.findById('ctr_2'))?.lastActiveAt).toBe(1_500);
+    expect((await sessions.findById('sess_sb'))?.updatedAt).toBe(sessionBeforeTouch.updatedAt);
+
+    // 5. beginReclaimIdleSandbox enforces live snapshot requirement & skips when still recently active
+    await expect(
+      coordinator.beginReclaimIdleSandbox({
+        sessionId: 'sess_sb',
+        sandboxId: 'ctr_2',
+        idleCutoffMs: 5_000,
+        mode: 'live',
+        workspaceSnapshot: undefined as unknown as Buffer,
+        now: 2_000,
+      })
+    ).rejects.toThrow(TaskStateTransitionError);
+
+    const skippedActive = await coordinator.beginReclaimIdleSandbox({
+      sessionId: 'sess_sb',
+      sandboxId: 'ctr_2',
+      idleCutoffMs: 1_400,
+      mode: 'live',
+      workspaceSnapshot: Buffer.from('should-not-write'),
+      now: 2_000,
+    });
+    expect(skippedActive).toEqual({ status: 'skipped', reason: 'sandbox_still_active' });
+    expect((await snapshots.findBySessionId('sess_sb'))?.archiveBytes.toString()).toBe(
+      'initial-tar'
+    );
+
+    // 6. beginReclaimIdleSandbox skips when a RUNNING task exists (even if Redis lock was lost!)
+    await coordinator.startUserTurn({
+      sessionId: 'sess_sb',
+      taskId: 'task_sb',
+      turnNodeId: 'turn_sb',
+      messageId: 'msg_sb',
+      content: 'run work',
+      now: 1_600,
+    });
+    // startUserTurn automatically refreshed sandboxes.lastActiveAt to 1_600
+    expect((await sandboxes.findById('ctr_2'))?.lastActiveAt).toBe(1_600);
+
+    const skippedRunning = await coordinator.beginReclaimIdleSandbox({
+      sessionId: 'sess_sb',
+      sandboxId: 'ctr_2',
+      idleCutoffMs: 5_000,
+      mode: 'live',
+      workspaceSnapshot: Buffer.from('must-not-overwrite'),
+      now: 6_000,
+    });
+    expect(skippedRunning).toEqual({ status: 'skipped', reason: 'task_running' });
+    expect((await sandboxes.findById('ctr_2'))?.status).toBe('ACTIVE');
+    expect((await snapshots.findBySessionId('sess_sb'))?.archiveBytes.toString()).toBe(
+      'initial-tar'
+    );
+
+    // 7. Once task pauses into WAITING, idle reclamation IS allowed and preserves sessions.updatedAt
+    await coordinator.commitTurnWaiting({
+      sessionId: 'sess_sb',
+      taskId: 'task_sb',
+      turnNodeId: 'turn_sb',
+      waitingNode: {
+        id: 'appr_sb',
+        type: 'APPROVAL',
+        input: {
+          toolCallId: 'tc_sb',
+          toolName: 'bash',
+          toolArgs: { command: 'git push' },
+          commandOrArgs: 'git push',
+          riskLevel: 'HIGH',
+          ruleId: 'bash_git_push',
+          reason: 'needs approval',
+        },
+      },
+      now: 1_700,
+    });
+    const updatedAtBeforeReclaim = (await sessions.findById('sess_sb'))!.updatedAt;
+    expect(updatedAtBeforeReclaim).toBe(1_700);
+
+    const reclaimed = await coordinator.beginReclaimIdleSandbox({
+      sessionId: 'sess_sb',
+      sandboxId: 'ctr_2',
+      idleCutoffMs: 5_000,
+      mode: 'live',
+      workspaceSnapshot: Buffer.from('reclaim-snap-v2'),
+      now: 10_000,
+    });
+    expect(reclaimed.status).toBe('reclaiming');
+    if (reclaimed.status !== 'reclaiming') throw new Error('expected reclaiming');
+    expect(reclaimed.sandbox.status).toBe('RECLAIMING');
+    expect(reclaimed.snapshot?.archiveBytes.toString()).toBe('reclaim-snap-v2');
+    // sessions.updatedAt was NOT bumped by idle reclamation
+    expect((await sessions.findById('sess_sb'))?.updatedAt).toBe(updatedAtBeforeReclaim);
+
+    // Repeated reclaim attempt is skipped cleanly
+    expect(
+      await coordinator.beginReclaimIdleSandbox({
+        sessionId: 'sess_sb',
+        sandboxId: 'ctr_2',
+        idleCutoffMs: 5_000,
+        mode: 'dead',
+        now: 10_100,
+      })
+    ).toEqual({ status: 'skipped', reason: 'sandbox_not_active' });
+
+    // New cold-start container can activate while ctr_2 is still RECLAIMING, and dead-mode reclaim preserves existing snapshot
+    const activated3 = await coordinator.activateSandbox({
+      sessionId: 'sess_sb',
+      sandboxId: 'ctr_3',
+      expectedActiveSandboxId: null,
+      now: 11_000,
+    });
+    expect(activated3.status).toBe('activated');
+    expect((await sandboxes.listReclaiming()).map((s) => s.id)).toEqual(['ctr_2']);
+
+    const deadReclaimed = await coordinator.beginReclaimIdleSandbox({
+      sessionId: 'sess_sb',
+      sandboxId: 'ctr_3',
+      idleCutoffMs: 11_500,
+      mode: 'dead',
+      now: 11_600,
+    });
+    expect(deadReclaimed.status).toBe('reclaiming');
+    if (deadReclaimed.status === 'reclaiming') {
+      expect(deadReclaimed.snapshot).toBeNull();
+    }
+    expect((await snapshots.findBySessionId('sess_sb'))?.archiveBytes.toString()).toBe(
+      'reclaim-snap-v2'
+    );
+
+    const activated4 = await coordinator.activateSandbox({
+      sessionId: 'sess_sb',
+      sandboxId: 'ctr_4',
+      expectedActiveSandboxId: null,
+      now: 11_700,
+    });
+    expect(activated4.status).toBe('activated');
+
+    // 8. destroySession hands off ALL non-DESTROYED sandboxes (both prior RECLAIMING and newly transitioned ACTIVE)
+    const destroyedSession = await coordinator.destroySession('sess_sb', 'user closed', 12_000);
+    expect(destroyedSession?.previousSandboxId).toBe('ctr_4');
+    expect(destroyedSession?.reclaimingSandboxes.map((s) => s.id)).toEqual([
+      'ctr_2',
+      'ctr_3',
+      'ctr_4',
+    ]);
+    expect((await sandboxes.listReclaiming()).map((s) => s.id)).toEqual([
+      'ctr_2',
+      'ctr_3',
+      'ctr_4',
+    ]);
+
+    await coordinator.markSandboxDestroyed('ctr_2', 12_100);
+    await coordinator.markSandboxDestroyed('ctr_3', 12_150);
+    await coordinator.markSandboxDestroyed('ctr_4', 12_200);
+    expect(await sandboxes.listReclaiming()).toEqual([]);
+
+    // 9. Transitional consistency guard rejects activateSandbox if legacy sessions.sandbox_id drifted from sandboxes ACTIVE row
+    await coordinator.createSession({ id: 'sess_drift', now: 13_000 });
+    await coordinator.markSessionReady('sess_drift', 'ctr_legacy_only', 13_100);
+    await expect(
+      coordinator.activateSandbox({
+        sessionId: 'sess_drift',
+        sandboxId: 'ctr_new',
+        expectedActiveSandboxId: null,
+        now: 13_200,
+      })
+    ).rejects.toThrow(TaskStateTransitionError);
+    expect((await sessions.findById('sess_drift'))?.sandboxId).toBe('ctr_legacy_only');
+    expect(await sandboxes.findActiveBySession('sess_drift')).toBeNull();
   });
 });

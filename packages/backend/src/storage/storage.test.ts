@@ -9,6 +9,7 @@ import {
   EventCacheStore,
   MessageRepository,
   RedisConnection,
+  SandboxRepository,
   SessionLockManager,
   SessionRepository,
   SnapshotRepository,
@@ -33,6 +34,7 @@ async function createTestDatabase() {
     pglite,
     db,
     sessions: new SessionRepository(db),
+    sandboxes: new SandboxRepository(db),
     tasks: new TaskRepository(db),
     taskNodes: new TaskNodeRepository(db),
     messages: new MessageRepository(db),
@@ -872,6 +874,111 @@ describe('PostgreSQL Drizzle Storage (PGlite)', () => {
     expect(committedTask?.status).toBe('WAITING');
     expect(committedTask?.currentNodeId).toBe('node_ok');
     expect(committedTask?.updatedAt).toBe(3000);
+  });
+
+  it('enforces single ACTIVE sandbox per session, monotonic lastActiveAt, two-phase RECLAIMING -> DESTROYED, and idle queries', async () => {
+    const { sessions, sandboxes, tasks, taskNodes } = await createTestDatabase();
+
+    const baseTs = 1_700_000_000_000;
+    await sessions.insert({ id: 'sess_sb_idle', createdAt: baseTs, updatedAt: baseTs });
+    await sessions.markReady('sess_sb_idle', 'ctr_idle', baseTs);
+    await sessions.insert({ id: 'sess_sb_run', createdAt: baseTs, updatedAt: baseTs });
+    await sessions.markReady('sess_sb_run', 'ctr_run', baseTs);
+    await sessions.insert({ id: 'sess_sb_wait', createdAt: baseTs, updatedAt: baseTs });
+    await sessions.markReady('sess_sb_wait', 'ctr_wait', baseTs);
+    await sessions.insert({ id: 'sess_sb_creating', createdAt: baseTs, updatedAt: baseTs });
+
+    const sbIdle = await sandboxes.insertActive({
+      id: 'ctr_idle',
+      sessionId: 'sess_sb_idle',
+      lastActiveAt: baseTs,
+      createdAt: baseTs,
+      updatedAt: baseTs,
+    });
+    expect(sbIdle.status).toBe('ACTIVE');
+    expect(sbIdle.lastActiveAt).toBe(baseTs);
+    expect(sbIdle.destroyedAt).toBeNull();
+
+    // Partial unique index forbids a second ACTIVE sandbox on the same session
+    await expect(
+      sandboxes.insertActive({
+        id: 'ctr_idle_dup',
+        sessionId: 'sess_sb_idle',
+        createdAt: baseTs + 10,
+      })
+    ).rejects.toThrow();
+
+    // Monotonic lastActiveAt handles 13-digit BIGINT epoch ms and ignores older timestamps
+    const touched = await sandboxes.touchLastActive('ctr_idle', baseTs + 5_000);
+    expect(touched?.lastActiveAt).toBe(baseTs + 5_000);
+    const notRolledBack = await sandboxes.touchLastActive('ctr_idle', baseTs + 1_000);
+    expect(notRolledBack?.lastActiveAt).toBe(baseTs + 5_000);
+    // sessions.updatedAt is completely untouched
+    expect((await sessions.findById('sess_sb_idle'))?.updatedAt).toBe(baseTs);
+
+    // markDestroyed refuses skipping RECLAIMING
+    expect(await sandboxes.markDestroyed('ctr_idle', baseTs + 6_000)).toBeNull();
+
+    // Active RUNNING task excludes session from listIdleActive; WAITING task stays eligible; CREATING excluded
+    await sandboxes.insertActive({
+      id: 'ctr_run',
+      sessionId: 'sess_sb_run',
+      lastActiveAt: baseTs,
+      createdAt: baseTs,
+    });
+    await tasks.insert({ id: 'task_sb_run', sessionId: 'sess_sb_run', createdAt: baseTs });
+
+    await sandboxes.insertActive({
+      id: 'ctr_wait',
+      sessionId: 'sess_sb_wait',
+      lastActiveAt: baseTs + 1_000,
+      createdAt: baseTs,
+    });
+    await tasks.insert({ id: 'task_sb_wait', sessionId: 'sess_sb_wait', createdAt: baseTs });
+    await taskNodes.insertIgnoreConflict({
+      id: 'node_sb_wait',
+      taskId: 'task_sb_wait',
+      sessionId: 'sess_sb_wait',
+      type: 'APPROVAL',
+      status: 'WAITING',
+      input: { toolCallId: 'tc_1' },
+      createdAt: baseTs,
+    });
+    await tasks.enterWaiting('task_sb_wait', 'node_sb_wait', baseTs + 500);
+
+    await sandboxes.insertActive({
+      id: 'ctr_creating',
+      sessionId: 'sess_sb_creating',
+      lastActiveAt: baseTs,
+      createdAt: baseTs,
+    });
+
+    const idleAt4k = await sandboxes.listIdleActive(baseTs + 4_000);
+    expect(idleAt4k.map((s) => s.id)).toEqual(['ctr_wait']);
+
+    const idleAt6k = await sandboxes.listIdleActive(baseTs + 6_000);
+    expect(idleAt6k.map((s) => s.id)).toEqual(['ctr_wait', 'ctr_idle']);
+
+    // ACTIVE -> RECLAIMING frees the unique ACTIVE slot so replacement container can coexist
+    const reclaiming = await sandboxes.markReclaiming('ctr_idle', baseTs + 10_000);
+    expect(reclaiming?.status).toBe('RECLAIMING');
+    expect(await sandboxes.markReclaiming('ctr_idle', baseTs + 10_500)).toBeNull();
+
+    const replacement = await sandboxes.insertActive({
+      id: 'ctr_idle_v2',
+      sessionId: 'sess_sb_idle',
+      lastActiveAt: baseTs + 11_000,
+      createdAt: baseTs + 11_000,
+    });
+    expect((await sandboxes.findActiveBySession('sess_sb_idle'))?.id).toBe(replacement.id);
+    expect((await sandboxes.listReclaiming()).map((s) => s.id)).toEqual(['ctr_idle']);
+
+    // RECLAIMING -> DESTROYED is strict & idempotent
+    const destroyed = await sandboxes.markDestroyed('ctr_idle', baseTs + 12_000);
+    expect(destroyed?.status).toBe('DESTROYED');
+    expect(destroyed?.destroyedAt).toBe(baseTs + 12_000);
+    expect(await sandboxes.markDestroyed('ctr_idle', baseTs + 13_000)).toBeNull();
+    expect(await sandboxes.listReclaiming()).toEqual([]);
   });
 });
 
