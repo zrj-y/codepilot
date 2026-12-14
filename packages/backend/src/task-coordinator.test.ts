@@ -643,5 +643,129 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
 
     // Idempotent second destroy returns null
     expect(await coordinator.destroySession('sess_del', 'again', 1500)).toBeNull();
+    // Claiming a node cancelled by destroySession reports already_resolved
+    const postDestroyClaim = await coordinator.claimWaitingNode({
+      sessionId: 'sess_del',
+      nodeId: 'appr_del',
+      outcome: 'SUCCEEDED',
+      mode: 'resume',
+    });
+    expect(postDestroyClaim.status).toBe('already_resolved');
+    // Starting a new turn on a destroyed session reports session_destroyed
+    expect(
+      (
+        await coordinator.startUserTurn({
+          sessionId: 'sess_del',
+          messageId: 'msg_after_del',
+          content: 'too late',
+        })
+      ).status
+    ).toBe('session_destroyed');
+  });
+
+  it('enforces state guards for missing sessions, non-waiting claims, non-RUNNING approval outcomes, and RUNNING destroy cancellation', async () => {
+    const { coordinator, sessions, tasks, taskNodes } = await createTestHarness();
+
+    // claimWaitingNode on missing session returns not_found
+    expect(
+      await coordinator.claimWaitingNode({
+        sessionId: 'sess_missing',
+        nodeId: 'node_x',
+        outcome: 'SUCCEEDED',
+        mode: 'resume',
+      })
+    ).toEqual({ status: 'not_found' });
+
+    await coordinator.createSession({ id: 'sess_guard', now: 1000 });
+    await coordinator.markSessionReady('sess_guard', 'ctr_g', 1100);
+    await coordinator.startUserTurn({
+      sessionId: 'sess_guard',
+      taskId: 'task_g',
+      turnNodeId: 'turn_g',
+      messageId: 'msg_g1',
+      content: 'run check',
+      now: 1200,
+    });
+
+    // Claiming a RUNNING AGENT_TURN node returns not_waiting
+    const claimRunning = await coordinator.claimWaitingNode({
+      sessionId: 'sess_guard',
+      nodeId: 'turn_g',
+      outcome: 'SUCCEEDED',
+      mode: 'resume',
+    });
+    expect(claimRunning.status).toBe('not_waiting');
+
+    // Wrong taskId fails commitTurnCompleted / commitTurnWaiting / commitTurnFailed
+    await expect(
+      coordinator.commitTurnCompleted({
+        sessionId: 'sess_guard',
+        taskId: 'wrong_task',
+        turnNodeId: 'turn_g',
+      })
+    ).rejects.toThrow(TaskStateTransitionError);
+
+    // Pause onto an APPROVAL node; recordApprovalOutcome must reject while task is still WAITING
+    await coordinator.commitTurnWaiting({
+      sessionId: 'sess_guard',
+      taskId: 'task_g',
+      turnNodeId: 'turn_g',
+      waitingNode: {
+        id: 'appr_g',
+        type: 'APPROVAL',
+        input: {
+          toolCallId: 'tc_g',
+          toolName: 'bash',
+          toolArgs: { command: 'git push' },
+          commandOrArgs: 'git push',
+          riskLevel: 'HIGH',
+          ruleId: 'bash_git_push',
+          reason: 'requires approval',
+        },
+      },
+      now: 1300,
+    });
+
+    await expect(
+      coordinator.recordApprovalOutcome({
+        sessionId: 'sess_guard',
+        taskId: 'task_g',
+        approval: { toolCallId: 'tc_g', toolName: 'bash', commandOrArgs: 'git push' },
+        decision: 'APPROVE',
+        execOutcome: { isError: false, output: 'ok' },
+        messageId: 'msg_premature',
+        now: 1350,
+      })
+    ).rejects.toThrow(TaskStateTransitionError);
+
+    // Destroying a session with an actively RUNNING AGENT_TURN cancels both task and RUNNING node
+    await coordinator.createSession({ id: 'sess_run_del', now: 1000 });
+    await coordinator.markSessionReady('sess_run_del', 'ctr_rd', 1100);
+    await coordinator.startUserTurn({
+      sessionId: 'sess_run_del',
+      taskId: 'task_rd',
+      turnNodeId: 'turn_rd',
+      messageId: 'msg_rd',
+      content: 'long task',
+      now: 1200,
+    });
+
+    const destroyedRunning = await coordinator.destroySession('sess_run_del', 'Aborted', 1300);
+    expect(destroyedRunning?.session.status).toBe('DESTROYED');
+    expect(destroyedRunning?.cancelledTask?.status).toBe('CANCELLED');
+    expect(destroyedRunning?.cancelledNodes.map((n) => n.id)).toEqual(['turn_rd']);
+    expect((await taskNodes.findById('turn_rd'))?.status).toBe('CANCELLED');
+    expect((await tasks.findById('task_rd'))?.status).toBe('CANCELLED');
+    expect((await sessions.findById('sess_run_del'))?.activeTaskId).toBeNull();
+
+    // Commit after destroy is rejected
+    await expect(
+      coordinator.commitTurnCompleted({
+        sessionId: 'sess_run_del',
+        taskId: 'task_rd',
+        turnNodeId: 'turn_rd',
+        now: 1400,
+      })
+    ).rejects.toThrow(TaskStateTransitionError);
   });
 });

@@ -286,21 +286,26 @@ export class TaskCoordinator {
   }
 
   /**
-   * Acquires an exclusive row lock on `sessions(id)` as the first lock in every multi-table
-   * transaction so concurrent operations on the same session follow one canonical lock order
-   * (`sessions` -> `tasks` / `task_nodes`) and cannot deadlock.
+   * Single transaction entry point for every per-session multi-table mutation.
+   * Always acquires an exclusive row lock (`FOR UPDATE`) on the `sessions` aggregate root
+   * first, so all concurrent operations on the same session serialize at one canonical root
+   * lock and cannot deadlock regardless of child-table write order.
    */
-  private async lockSessionForUpdate(
+  private async withLockedSession<T>(
     sessionId: string,
-    tx: DrizzleDb
-  ): Promise<SessionRecord | null> {
-    const [row] = await tx
-      .select()
-      .from(sessionsTable)
-      .where(eq(sessionsTable.id, sessionId))
-      .for('update')
-      .limit(1);
-    return row ?? null;
+    fn: (tx: DrizzleDb, session: SessionRecord | null) => Promise<T>,
+    existingTx?: DrizzleDb
+  ): Promise<T> {
+    const execute = async (tx: DrizzleDb): Promise<T> => {
+      const [row] = await tx
+        .select()
+        .from(sessionsTable)
+        .where(eq(sessionsTable.id, sessionId))
+        .for('update')
+        .limit(1);
+      return fn(tx, row ?? null);
+    };
+    return existingTx ? execute(existingTx) : this.db.transaction(execute);
   }
 
   private async insertMessageStrict(
@@ -428,29 +433,30 @@ export class TaskCoordinator {
     this.assertSnapshotSize(sessionId, archiveBytes);
     const ts = options.now ?? Date.now();
 
-    const execute = async (tx: DrizzleDb): Promise<WorkspaceSnapshotRecord> => {
-      const session = await this.lockSessionForUpdate(sessionId, tx);
-      if (!session || session.status === 'DESTROYED') {
-        throw new TaskStateTransitionError(
-          sessionId,
-          `Cannot save workspace snapshot: session "${sessionId}" is missing or destroyed.`
+    return this.withLockedSession(
+      sessionId,
+      async (tx, session) => {
+        if (!session || session.status === 'DESTROYED') {
+          throw new TaskStateTransitionError(
+            sessionId,
+            `Cannot save workspace snapshot: session "${sessionId}" is missing or destroyed.`
+          );
+        }
+
+        const snapshot = await this.snapshots.upsert(
+          {
+            sessionId,
+            archiveBytes,
+            createdAt: ts,
+            updatedAt: ts,
+          },
+          tx
         );
-      }
-
-      const snapshot = await this.snapshots.upsert(
-        {
-          sessionId,
-          archiveBytes,
-          createdAt: ts,
-          updatedAt: ts,
-        },
-        tx
-      );
-      await this.sessions.touchUpdatedAt(sessionId, ts, tx);
-      return snapshot;
-    };
-
-    return options.tx ? execute(options.tx) : this.db.transaction(execute);
+        await this.sessions.touchUpdatedAt(sessionId, ts, tx);
+        return snapshot;
+      },
+      options.tx
+    );
   }
 
   /**
@@ -465,7 +471,11 @@ export class TaskCoordinator {
   ): Promise<DestroySessionResult | null> {
     const ts = now ?? Date.now();
 
-    return this.db.transaction(async (tx) => {
+    return this.withLockedSession(sessionId, async (tx, session) => {
+      if (!session || session.status === 'DESTROYED') {
+        return null;
+      }
+
       const destroyedSession = await this.sessions.markDestroyed(sessionId, ts, tx);
       if (!destroyedSession) {
         return null;
@@ -522,30 +532,36 @@ export class TaskCoordinator {
     const taskId = input.taskId ?? generateId('task');
     const turnNodeId = input.turnNodeId ?? generateId('node');
 
-    return this.db.transaction(async (tx) => {
+    return this.withLockedSession(input.sessionId, async (tx, session) => {
+      if (!session) {
+        return { status: 'session_not_found' };
+      }
+      if (session.status === 'CREATING') {
+        return { status: 'session_not_ready', session };
+      }
+      if (session.status === 'DESTROYED') {
+        return { status: 'session_destroyed', session };
+      }
+      if (session.activeTaskId !== null) {
+        return {
+          status: 'session_busy',
+          session,
+          activeTaskId: session.activeTaskId,
+        };
+      }
+
       const claimedSession = await this.sessions.claimActiveTask(
         input.sessionId,
         taskId,
         ts,
         tx
       );
-
       if (!claimedSession) {
-        const existing = await this.sessions.findById(input.sessionId, tx);
-        if (!existing) {
-          return { status: 'session_not_found' };
-        }
-        if (existing.status === 'CREATING') {
-          return { status: 'session_not_ready', session: existing };
-        }
-        if (existing.status === 'DESTROYED') {
-          return { status: 'session_destroyed', session: existing };
-        }
-        return {
-          status: 'session_busy',
-          session: existing,
-          activeTaskId: existing.activeTaskId,
-        };
+        throw new TaskStateTransitionError(
+          input.sessionId,
+          `Cannot claim active task "${taskId}" on session "${input.sessionId}".`,
+          { taskId, nodeId: turnNodeId }
+        );
       }
 
       const userMessage = await this.insertMessageStrict(
@@ -624,8 +640,7 @@ export class TaskCoordinator {
     this.assertSnapshotSize(input.sessionId, input.workspaceSnapshot);
     const ts = input.now ?? Date.now();
 
-    return this.db.transaction(async (tx) => {
-      const session = await this.lockSessionForUpdate(input.sessionId, tx);
+    return this.withLockedSession(input.sessionId, async (tx, session) => {
       if (!session || session.status === 'DESTROYED' || session.activeTaskId !== input.taskId) {
         throw new TaskStateTransitionError(
           input.sessionId,
@@ -697,8 +712,7 @@ export class TaskCoordinator {
     this.assertSnapshotSize(input.sessionId, input.workspaceSnapshot);
     const ts = input.now ?? Date.now();
 
-    return this.db.transaction(async (tx) => {
-      const session = await this.lockSessionForUpdate(input.sessionId, tx);
+    return this.withLockedSession(input.sessionId, async (tx, session) => {
       if (!session || session.status === 'DESTROYED' || session.activeTaskId !== input.taskId) {
         throw new TaskStateTransitionError(
           input.sessionId,
@@ -782,8 +796,7 @@ export class TaskCoordinator {
     this.assertSnapshotSize(input.sessionId, input.workspaceSnapshot);
     const ts = input.now ?? Date.now();
 
-    return this.db.transaction(async (tx) => {
-      const session = await this.lockSessionForUpdate(input.sessionId, tx);
+    return this.withLockedSession(input.sessionId, async (tx, session) => {
       if (!session || session.status === 'DESTROYED' || session.activeTaskId !== input.taskId) {
         throw new TaskStateTransitionError(
           input.sessionId,
@@ -847,14 +860,13 @@ export class TaskCoordinator {
 
   /**
    * Atomically claims and resolves a `WAITING` node (e.g. `APPROVAL` or `CIRCUIT_BREAKER`).
-   * Concurrent submissions serialize on the `task_nodes` row lock so exactly one caller
+   * Concurrent submissions serialize on the `sessions` root row lock so exactly one caller
    * transitions the task (`resume` -> `RUNNING` + new `AGENT_TURN` node, or `cancel` -> `CANCELLED`).
    */
   public async claimWaitingNode(input: ClaimWaitingNodeInput): Promise<ClaimWaitingNodeResult> {
     const ts = input.now ?? Date.now();
 
-    return this.db.transaction(async (tx) => {
-      const session = await this.lockSessionForUpdate(input.sessionId, tx);
+    return this.withLockedSession(input.sessionId, async (tx, session) => {
       if (!session) {
         return { status: 'not_found' };
       }
@@ -984,8 +996,7 @@ export class TaskCoordinator {
     this.assertSnapshotSize(input.sessionId, input.workspaceSnapshot);
     const ts = input.now ?? Date.now();
 
-    return this.db.transaction(async (tx) => {
-      const session = await this.lockSessionForUpdate(input.sessionId, tx);
+    return this.withLockedSession(input.sessionId, async (tx, session) => {
       if (!session || session.status === 'DESTROYED') {
         throw new TaskStateTransitionError(
           input.sessionId,
