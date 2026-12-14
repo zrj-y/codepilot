@@ -9,7 +9,9 @@ import {
   verifySandboxRuntimeGate,
   resolveWorkspacePath,
   packFilesToTar,
+  packWorkspaceSnapshotToTar,
   extractSingleFileFromTar,
+  extractWorkspaceFilesFromTar,
   WORKSPACE_ROOT,
 } from './docker-sandbox.js';
 
@@ -295,6 +297,7 @@ describe('HardenedDockerSandbox', () => {
     expect(entries).toEqual([{ path: "sub's dir/$app.py", size: 12 }]);
     expect(capturedCmd[capturedCmd.length - 1]).toContain("'\\''");
     expect(capturedCmd[capturedCmd.length - 1]).toContain("sys.argv[1]");
+    expect(capturedCmd[capturedCmd.length - 1]).toContain('os.path.islink(p)');
   });
 
   it('attaches to running managed containers matching sessionId and rejects missing, stopped, or mismatched ones', async () => {
@@ -644,5 +647,47 @@ describe('HardenedDockerSandbox', () => {
     await expect(sandbox.exportWorkspaceSnapshotById('ctr_foreign', 1024)).rejects.toThrow(
       SandboxOwnershipMismatchError
     );
+  });
+
+  it('packWorkspaceSnapshotToTar and extractWorkspaceFilesFromTar roundtrip nested files, filter ignored dirs, and reject path escapes', async () => {
+    const archive = await packWorkspaceSnapshotToTar({
+      'src/b.ts': 'export const b = 2;\n',
+      'README.md': '# 你好\n',
+      'node_modules/pkg/index.js': 'ignored',
+      '.git/HEAD': 'ref: refs/heads/main',
+      '__pycache__/mod.pyc': 'ignored',
+      '.venv/bin/python': 'ignored',
+    });
+
+    const files = await extractWorkspaceFilesFromTar(archive);
+    expect(files).toEqual([
+      {
+        path: 'README.md',
+        size: Buffer.byteLength('# 你好\n', 'utf8'),
+        content: '# 你好\n',
+      },
+      {
+        path: 'src/b.ts',
+        size: Buffer.byteLength('export const b = 2;\n', 'utf8'),
+        content: 'export const b = 2;\n',
+      },
+    ]);
+
+    expect(await extractWorkspaceFilesFromTar(Buffer.alloc(0))).toEqual([]);
+    await expect(
+      packWorkspaceSnapshotToTar({ '../escape.txt': 'nope' })
+    ).rejects.toThrow(/escapes sandbox workspace/);
+
+    // Deduplicates equivalent paths and enforces maxBytes fail-fast while streaming
+    const dedupArchive = await packWorkspaceSnapshotToTar({
+      'a.ts': 'old',
+      '/workspace/a.ts': 'new',
+    });
+    expect(await extractWorkspaceFilesFromTar(dedupArchive)).toEqual([
+      { path: 'a.ts', size: 3, content: 'new' },
+    ]);
+    await expect(
+      packWorkspaceSnapshotToTar({ 'big.txt': 'x'.repeat(2048) }, 512)
+    ).rejects.toThrow(SandboxSnapshotTooLargeError);
   });
 });

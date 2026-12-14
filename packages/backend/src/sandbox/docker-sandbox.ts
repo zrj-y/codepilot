@@ -1,7 +1,7 @@
 import Docker from 'dockerode';
 import tar from 'tar-stream';
 import path from 'node:path';
-import { PassThrough } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import { readFileSync } from 'node:fs';
 
 export const WORKSPACE_ROOT = '/workspace';
@@ -29,6 +29,20 @@ export interface SandboxFileEntry {
   path: string;
   size: number;
 }
+
+export interface WorkspaceSnapshotFile {
+  path: string;
+  size: number;
+  content: string;
+}
+
+export const IGNORED_WORKSPACE_DIRS: ReadonlySet<string> = new Set([
+  '.git',
+  'node_modules',
+  '__pycache__',
+  '.pytest_cache',
+  '.venv',
+]);
 
 export type AttachSandboxResult = 'attached' | 'not_found' | 'stopped';
 
@@ -266,6 +280,236 @@ export async function extractSingleFileFromTar(stream: NodeJS.ReadableStream): P
     extract.on('error', reject);
     stream.on('error', reject);
     stream.pipe(extract);
+  });
+}
+
+/**
+ * Packs a map of workspace-relative paths -> file contents into a tar archive buffer matching
+ * Docker's `container.getArchive({ path: '/workspace' })` layout (`workspace/<relPath>`),
+ * so it can be stored directly in `workspace_snapshots` and restored via `putArchive({ path: '/' })`.
+ * Deduplicates equivalent normalized paths and fails fast with `SandboxSnapshotTooLargeError`
+ * if `maxBytes` is provided and exceeded while streaming.
+ */
+export async function packWorkspaceSnapshotToTar(
+  files: Record<string, string | Buffer>,
+  maxBytes?: number
+): Promise<Buffer> {
+  // Normalize & deduplicate paths first so equivalent keys (e.g. "a.ts" and "/workspace/a.ts")
+  // never produce duplicate tar entries.
+  const normalizedFiles = new Map<string, Buffer>();
+  for (const [rawPath, rawContent] of Object.entries(files)) {
+    const absPath = resolveWorkspacePath(rawPath);
+    if (absPath === WORKSPACE_ROOT) {
+      throw new Error(`Cannot overwrite workspace root as a file: ${rawPath}`);
+    }
+    const relPath = path.posix.relative(WORKSPACE_ROOT, absPath);
+    const data = typeof rawContent === 'string' ? Buffer.from(rawContent, 'utf8') : rawContent;
+    normalizedFiles.set(relPath, data);
+  }
+
+  const pack = tar.pack();
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  let sizeExceededError: SandboxSnapshotTooLargeError | null = null;
+  const createdDirs = new Set<string>(['workspace']);
+
+  const collectPromise = new Promise<Buffer>((resolve, reject) => {
+    let settled = false;
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    pack.on('data', (chunk: unknown) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+      totalBytes += buf.length;
+      if (maxBytes !== undefined && totalBytes > maxBytes) {
+        sizeExceededError = new SandboxSnapshotTooLargeError(totalBytes, maxBytes);
+        pack.destroy();
+        fail(sizeExceededError);
+        return;
+      }
+      chunks.push(buf);
+    });
+    pack.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks));
+    });
+    pack.on('error', (err: Error) => fail(err));
+  });
+
+  pack.entry({
+    name: 'workspace/',
+    type: 'directory',
+    mode: 0o755,
+    uid: SANDBOX_UID,
+    gid: SANDBOX_GID,
+  });
+
+  const ensureDirHeaders = (posixRelDir: string) => {
+    if (!posixRelDir || posixRelDir === '.') return;
+    const parts = posixRelDir.split('/').filter(Boolean);
+    let current = 'workspace';
+    for (const part of parts) {
+      current = `${current}/${part}`;
+      if (!createdDirs.has(current)) {
+        createdDirs.add(current);
+        pack.entry({
+          name: `${current}/`,
+          type: 'directory',
+          mode: 0o755,
+          uid: SANDBOX_UID,
+          gid: SANDBOX_GID,
+        });
+      }
+    }
+  };
+
+  try {
+    const entries = Array.from(normalizedFiles.entries()).sort(([a], [b]) => a.localeCompare(b));
+    for (const [relPath, data] of entries) {
+      if (sizeExceededError) {
+        break;
+      }
+      const parentDir = path.posix.dirname(relPath);
+      ensureDirHeaders(parentDir);
+
+      pack.entry(
+        {
+          name: `workspace/${relPath}`,
+          type: 'file',
+          mode: 0o644,
+          size: data.length,
+          uid: SANDBOX_UID,
+          gid: SANDBOX_GID,
+        },
+        data
+      );
+    }
+
+    if (!sizeExceededError) {
+      pack.finalize();
+    }
+    return await collectPromise;
+  } catch (err) {
+    collectPromise.catch(() => {});
+    pack.destroy();
+    throw err;
+  }
+}
+
+function normalizeTarWorkspaceRelPath(rawName: string): string | null {
+  let cleaned = rawName.replace(/\\/g, '/').trim();
+  while (cleaned.startsWith('./')) {
+    cleaned = cleaned.slice(2);
+  }
+  while (cleaned.startsWith('/')) {
+    cleaned = cleaned.slice(1);
+  }
+  if (cleaned === 'workspace' || cleaned === 'workspace/') {
+    return null;
+  }
+  if (cleaned.startsWith('workspace/')) {
+    cleaned = cleaned.slice('workspace/'.length);
+  }
+  if (!cleaned || cleaned.endsWith('/')) {
+    return null;
+  }
+
+  const segments = cleaned.split('/').filter(Boolean);
+  if (segments.length === 0) {
+    return null;
+  }
+  for (const seg of segments) {
+    if (seg === '.' || seg === '..') {
+      return null;
+    }
+  }
+  // Exclude ignored workspace directories (matching `listFiles()`)
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    if (IGNORED_WORKSPACE_DIRS.has(segments[i])) {
+      return null;
+    }
+  }
+
+  const relPath = segments.join('/');
+  const absPath = resolveWorkspacePath(relPath);
+  if (absPath === WORKSPACE_ROOT) {
+    return null;
+  }
+  return path.posix.relative(WORKSPACE_ROOT, absPath);
+}
+
+/**
+ * Extracts workspace files from an in-memory tar archive buffer previously created by
+ * `exportWorkspaceSnapshot` or `packWorkspaceSnapshotToTar`, excluding ignored directories
+ * (`.git`, `node_modules`, `__pycache__`, `.pytest_cache`, `.venv`) to match `listFiles()`.
+ */
+export async function extractWorkspaceFilesFromTar(
+  tarBuffer: Buffer
+): Promise<WorkspaceSnapshotFile[]> {
+  if (tarBuffer.length === 0) {
+    return [];
+  }
+
+  return new Promise<WorkspaceSnapshotFile[]>((resolve, reject) => {
+    const extract = tar.extract();
+    const byPath = new Map<string, WorkspaceSnapshotFile>();
+    let settled = false;
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    extract.on('entry', (header, entryStream, next) => {
+      if (header.type !== 'file') {
+        entryStream.resume();
+        entryStream.on('end', next);
+        entryStream.on('error', fail);
+        return;
+      }
+
+      const relPath = normalizeTarWorkspaceRelPath(header.name);
+      if (!relPath) {
+        entryStream.resume();
+        entryStream.on('end', next);
+        entryStream.on('error', fail);
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      entryStream.on('data', (chunk: unknown) => {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
+      });
+      entryStream.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        byPath.set(relPath, {
+          path: relPath,
+          size: buf.length,
+          content: buf.toString('utf8'),
+        });
+        next();
+      });
+      entryStream.on('error', fail);
+    });
+
+    extract.on('finish', () => {
+      if (settled) return;
+      settled = true;
+      const sorted = Array.from(byPath.values()).sort((a, b) => a.path.localeCompare(b.path));
+      resolve(sorted);
+    });
+
+    extract.on('error', fail);
+
+    const src = Readable.from([tarBuffer]);
+    src.on('error', fail);
+    src.pipe(extract);
   });
 }
 
@@ -734,6 +978,8 @@ export class HardenedDockerSandbox {
       "    dn[:] = sorted([d for d in dn if d not in ('.git', 'node_modules', '__pycache__', '.pytest_cache', '.venv')])",
       '    for f in sorted(fn):',
       '        p = os.path.join(dp, f)',
+      '        if os.path.islink(p):',
+      '            continue',
       "        rel = os.path.relpath(p, '/workspace').replace('\\\\', '/')",
       "        out.append({'path': rel, 'size': os.path.getsize(p)})",
       'print(json.dumps(out))',

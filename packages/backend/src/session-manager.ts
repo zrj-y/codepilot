@@ -4,7 +4,11 @@ import { GithubMcpClient, parseGithubRepoUrl } from './extensions/github-mcp.js'
 import type { CircuitBreakerEvent, TestRoundEvent } from './extensions/sandbox-ext.js';
 import type { PendingApprovalPayload, SecurityRule } from './extensions/security-ext.js';
 import { createPiAgentRunner, type AgentRunner } from './pi-agent-runner.js';
-import { DEFAULT_MAX_SNAPSHOT_BYTES } from './sandbox/docker-sandbox.js';
+import {
+  DEFAULT_MAX_SNAPSHOT_BYTES,
+  SandboxSnapshotTooLargeError,
+  packWorkspaceSnapshotToTar,
+} from './sandbox/docker-sandbox.js';
 import {
   SandboxManager,
   type ReclaimIdleSandboxesOptions,
@@ -46,6 +50,7 @@ import {
 import {
   TaskCoordinator,
   TaskStateTransitionError,
+  WorkspaceSnapshotSizeLimitError,
   type DestroySessionResult,
   type RecoverOrphanedTaskResult,
 } from './task-coordinator.js';
@@ -127,6 +132,7 @@ export class CodePilotSessionManager {
   private readonly sandboxManager: SandboxManager;
   private readonly turnExecutor: TurnExecutor;
   private readonly metrics?: SessionManagerMetricsHooks;
+  private readonly maxSnapshotBytes: number;
   private readonly lockTtlMs?: number;
 
   private readonly activeRuns = new Set<Promise<void>>();
@@ -173,6 +179,7 @@ export class CodePilotSessionManager {
     this.ownsGithubClient = !options.githubClient;
     this.githubClient = options.githubClient ?? new GithubMcpClient();
     this.metrics = options.metrics;
+    this.maxSnapshotBytes = maxSnapshotBytes;
     this.lockTtlMs = options.lockTtlMs;
 
     const agentRunner: AgentRunner =
@@ -347,8 +354,22 @@ export class CodePilotSessionManager {
       initialFiles = { ...fetched.files, ...initialFiles };
     }
 
+    let initialSnapshot: Buffer | undefined;
+    if (Object.keys(initialFiles).length > 0) {
+      try {
+        initialSnapshot = await packWorkspaceSnapshotToTar(initialFiles, this.maxSnapshotBytes);
+      } catch (err) {
+        if (err instanceof SandboxSnapshotTooLargeError) {
+          throw new WorkspaceSnapshotSizeLimitError(sessionId, err.sizeBytes, err.maxBytes);
+        }
+        throw err;
+      }
+    }
+
     await this.taskCoordinator.createSession({ id: sessionId, repoUrl });
-    const sandboxId = await this.sandboxManager.provisionInitial(sessionId, initialFiles);
+    const sandboxId = await this.sandboxManager.provisionInitial(sessionId, initialFiles, {
+      initialSnapshot,
+    });
     return { sessionId, sandboxId, status: 'READY' };
   }
 
@@ -684,23 +705,7 @@ export class CodePilotSessionManager {
       throw new SessionStateError(`Session ${sessionId} is not ready (status=${session.status}).`);
     }
 
-    const activeTask = session.activeTaskId
-      ? await this.tasks.findById(session.activeTaskId)
-      : null;
-    const allowColdStart = activeTask?.status !== 'RUNNING';
-    const sandbox = await this.sandboxManager.ensureForSession(sessionId, { allowColdStart });
-    const entries = await sandbox.listFiles();
-    const files: SessionFileContent[] = [];
-
-    for (const entry of entries) {
-      const content = (await sandbox.readFileOrNull(entry.path)) ?? '';
-      files.push({
-        path: entry.path,
-        size: entry.size,
-        content,
-      });
-    }
-
+    const files = await this.sandboxManager.readSessionFiles(sessionId);
     return { sessionId, files };
   }
 

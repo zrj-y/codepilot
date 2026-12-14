@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import type { SessionEntry, SessionManager as PiSessionManager } from '@earendil-works/pi-coding-agent';
 import type {
   ApplyApprovalOutcomeResult,
@@ -10,7 +10,9 @@ import type {
 import { DEFAULT_MAX_SNAPSHOT_BYTES, WORKSPACE_ROOT } from './sandbox/docker-sandbox.js';
 import {
   SandboxRepository,
+  sandboxes as sandboxesTable,
   sessions as sessionsTable,
+  workspaceSnapshots as workspaceSnapshotsTable,
   type ApprovalDecision,
   type Database,
   type DrizzleDb,
@@ -329,6 +331,10 @@ export type VerifyAndTouchActiveSandboxResult =
 
 export type ReadySessionActiveSandboxResult =
   | { status: 'ready'; session: SessionRecord; activeSandbox: SandboxRecord | null }
+  | { status: 'not_ready'; sessionStatus: SessionStatus | 'missing' };
+
+export type ReadySessionSnapshotResult =
+  | { status: 'ready'; snapshot: WorkspaceSnapshotRecord | null }
   | { status: 'not_ready'; sessionStatus: SessionStatus | 'missing' };
 
 export interface DestroySessionResult {
@@ -752,18 +758,29 @@ export class TaskCoordinator {
   }
 
   /**
-   * Read-only lookup of a session's readiness and current `ACTIVE` sandbox row,
-   * exposed so `SandboxManager` never needs direct access to raw repositories.
+   * Single-statement MVCC snapshot read of a session's readiness and current `ACTIVE` sandbox
+   * (zero write lock; cannot observe split state across concurrent `destroySession`).
    */
   public async getReadySessionActiveSandbox(
     sessionId: string
   ): Promise<ReadySessionActiveSandboxResult> {
-    const session = await this.sessions.findById(sessionId);
-    if (!session || session.status !== 'READY') {
-      return { status: 'not_ready', sessionStatus: session?.status ?? 'missing' };
+    const [row] = await this.db.client
+      .select({
+        session: sessionsTable,
+        activeSandbox: sandboxesTable,
+      })
+      .from(sessionsTable)
+      .leftJoin(
+        sandboxesTable,
+        and(eq(sandboxesTable.sessionId, sessionsTable.id), eq(sandboxesTable.status, 'ACTIVE'))
+      )
+      .where(eq(sessionsTable.id, sessionId))
+      .limit(1);
+
+    if (!row || row.session.status !== 'READY') {
+      return { status: 'not_ready', sessionStatus: row?.session.status ?? 'missing' };
     }
-    const activeSandbox = await this.sandboxes.findActiveBySession(sessionId);
-    return { status: 'ready', session, activeSandbox };
+    return { status: 'ready', session: row.session, activeSandbox: row.activeSandbox };
   }
 
   public listIdleActiveSandboxes(
@@ -783,6 +800,28 @@ export class TaskCoordinator {
 
   public findWorkspaceSnapshot(sessionId: string): Promise<WorkspaceSnapshotRecord | null> {
     return this.snapshots.findBySessionId(sessionId);
+  }
+
+  /**
+   * Single-statement MVCC snapshot read (`LEFT JOIN`) of session readiness and
+   * `workspace_snapshots`, guaranteeing under PostgreSQL `READ COMMITTED` that a
+   * concurrently destroyed session can never be observed as `READY` with a deleted `null` snapshot.
+   */
+  public async readReadySessionSnapshot(sessionId: string): Promise<ReadySessionSnapshotResult> {
+    const [row] = await this.db.client
+      .select({
+        sessionStatus: sessionsTable.status,
+        snapshot: workspaceSnapshotsTable,
+      })
+      .from(sessionsTable)
+      .leftJoin(workspaceSnapshotsTable, eq(workspaceSnapshotsTable.sessionId, sessionsTable.id))
+      .where(eq(sessionsTable.id, sessionId))
+      .limit(1);
+
+    if (!row || row.sessionStatus !== 'READY') {
+      return { status: 'not_ready', sessionStatus: row?.sessionStatus ?? 'missing' };
+    }
+    return { status: 'ready', snapshot: row.snapshot };
   }
 
   public async saveWorkspaceSnapshot(

@@ -5,6 +5,8 @@ import { createPiAgentRunner, type PiStreamFn } from './pi-agent-runner.js';
 import {
   SandboxOwnershipMismatchError,
   SandboxSnapshotTooLargeError,
+  extractWorkspaceFilesFromTar,
+  packWorkspaceSnapshotToTar,
   type ExecResult,
   type HardenedDockerSandbox,
   type TerminalChunkEvent,
@@ -19,6 +21,7 @@ import {
   TaskNodeNotFoundError,
   type SandboxFactory,
 } from './session-manager.js';
+import { WorkspaceSnapshotSizeLimitError } from './task-coordinator.js';
 import {
   Database,
   EventCacheStore,
@@ -292,7 +295,7 @@ class FakeSandboxCluster {
         async exportWorkspaceSnapshot(maxBytes = 20 * 1024 * 1024) {
           const rec = getContainer();
           const obj = Object.fromEntries(rec.files.entries());
-          const buf = Buffer.from(JSON.stringify(obj), 'utf8');
+          const buf = await packWorkspaceSnapshotToTar(obj);
           if (buf.length > maxBytes) {
             throw new SandboxSnapshotTooLargeError(buf.length, maxBytes);
           }
@@ -311,7 +314,7 @@ class FakeSandboxCluster {
             );
           }
           const obj = Object.fromEntries(rec.files.entries());
-          const buf = Buffer.from(JSON.stringify(obj), 'utf8');
+          const buf = await packWorkspaceSnapshotToTar(obj);
           if (buf.length > maxBytes) {
             throw new SandboxSnapshotTooLargeError(buf.length, maxBytes);
           }
@@ -319,10 +322,10 @@ class FakeSandboxCluster {
         },
         async restoreWorkspaceSnapshot(tarBuffer: Buffer) {
           const rec = getContainer();
-          const obj = JSON.parse(tarBuffer.toString('utf8')) as Record<string, string>;
+          const extracted = await extractWorkspaceFilesFromTar(tarBuffer);
           rec.files.clear();
-          for (const [k, v] of Object.entries(obj)) {
-            rec.files.set(k, v);
+          for (const f of extracted) {
+            rec.files.set(`/workspace/${f.path}`, f.content);
           }
         },
         async exec(
@@ -890,25 +893,35 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
           throw new Error('metrics sink unavailable');
         },
       },
-      agentRunner: async () => ({
-        outcome: 'waiting_approval',
-        assistantText: '',
-        interceptedApproval: {
-          approvalId: 'appr_oversize',
-          toolCallId: 'tc_big',
-          toolName: 'bash',
-          toolArgs: { command: 'git push origin main' },
-          commandOrArgs: 'git push origin main',
-          riskLevel: 'HIGH',
-          ruleId: 'bash_git_push',
-          reason: 'requires approval',
-        },
-      }),
+      agentRunner: async ({ sandbox }) => {
+        await sandbox.writeFile('big.txt', 'this file is much larger than 8 bytes');
+        return {
+          outcome: 'waiting_approval',
+          assistantText: '',
+          interceptedApproval: {
+            approvalId: 'appr_oversize',
+            toolCallId: 'tc_big',
+            toolName: 'bash',
+            toolArgs: { command: 'git push origin main' },
+            commandOrArgs: 'git push origin main',
+            riskLevel: 'HIGH',
+            ruleId: 'bash_git_push',
+            reason: 'requires approval',
+          },
+        };
+      },
     });
 
-    const bigSess = await smallLimitManager.createSession({
-      files: { 'big.txt': 'this file is much larger than 8 bytes' },
-    });
+    // Oversized initialFiles fails fast BEFORE starting any Docker container
+    const countBeforeOversizeInit = cluster.containers.size;
+    await expect(
+      smallLimitManager.createSession({
+        files: { 'big.txt': 'this file is much larger than 8 bytes' },
+      })
+    ).rejects.toThrow(WorkspaceSnapshotSizeLimitError);
+    expect(cluster.containers.size).toBe(countBeforeOversizeInit);
+
+    const bigSess = await smallLimitManager.createSession();
     await smallLimitManager.sendMessage(bigSess.sessionId, 'push');
     await smallLimitManager.waitForBackgroundRuns();
 
@@ -1057,8 +1070,9 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
     });
 
     const raceSess = await raceManager.createSession({ files: { 'a.txt': 'ok' } });
-    // Kill original container & detach local reference so next getSessionFiles triggers cold start
+    // Kill & remove original container so next sendMessage triggers cold start (and getSessionFiles reads PG snapshot!)
     cluster.containers.get(raceSess.sandboxId)!.running = false;
+    cluster.containers.get(raceSess.sandboxId)!.removed = true;
     await raceManager.shutdown();
 
     // Create a fresh replica for the cold-start CAS race test
@@ -1084,13 +1098,25 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
         };
         return inner;
       },
-      agentRunner: async () => ({ outcome: 'completed', assistantText: 'ok' }),
+      agentRunner: async ({ sandbox }) => ({
+        outcome: 'completed',
+        assistantText: `restored:${await sandbox.readFile('a.txt')}`,
+      }),
     });
 
-    const recoveredFiles = await replicaC.getSessionFiles(raceSess.sessionId);
-    expect(recoveredFiles.sessionId).toBe(raceSess.sessionId);
+    // getSessionFiles is strictly read-only: serves initial files from PG snapshot WITHOUT creating a container!
+    const containersBeforeReadOnly = cluster.containers.size;
+    const snapOnlyFiles = await replicaC.getSessionFiles(raceSess.sessionId);
+    expect(snapOnlyFiles.files.find((f) => f.path === 'a.txt')?.content).toBe('ok');
+    expect(cluster.containers.size).toBe(containersBeforeReadOnly);
+    expect(replicaDetachTriggered).toBe(false);
+
+    // sendMessage triggers cold-start, retries CAS against null, and restores initial snapshot
+    await replicaC.sendMessage(raceSess.sessionId, 'run after crash');
+    await replicaC.waitForBackgroundRuns();
     expect(replicaDetachTriggered).toBe(true);
     expect((await replicaC.getActiveSandbox(raceSess.sessionId))?.id).toBeTruthy();
+    expect((await replicaC.listMessages(raceSess.sessionId)).at(-1)?.content).toBe('restored:ok');
 
     // 3. shutdown() rejects new sendMessage immediately
     await replicaC.shutdown();
@@ -1147,9 +1173,10 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
       content: 'died mid-flight',
     });
 
-    // While a task is marked RUNNING and container attach fails on a fresh replica,
-    // getSessionFiles MUST NOT cold-start & rebind a replacement container.
+    // While a task is marked RUNNING and container is gone on a fresh replica,
+    // getSessionFiles is strictly read-only: serves initial PG snapshot WITHOUT cold-starting a container.
     cluster.containers.get(sandboxId)!.running = false;
+    cluster.containers.get(sandboxId)!.removed = true;
     const readReplica = new CodePilotSessionManager({
       db,
       lockManager,
@@ -1158,7 +1185,8 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
       agentRunner: async () => ({ outcome: 'completed', assistantText: 'ok' }),
     });
     const containersBeforeFiles = cluster.containers.size;
-    await expect(readReplica.getSessionFiles(sessionId)).rejects.toThrow(SessionStateError);
+    const readOnlyFiles = await readReplica.getSessionFiles(sessionId);
+    expect(readOnlyFiles.files.find((f) => f.path === 'app.ts')?.content).toBe('1');
     expect(cluster.containers.size).toBe(containersBeforeFiles);
 
     // sendMessage holds the exclusive Redis lock -> auto-recovers orphaned RUNNING task_crashed -> runs new turn
@@ -1216,7 +1244,8 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
     expect(cluster.containers.get(idleSess.sandboxId)?.running).toBe(false);
     expect(await readReplica.getActiveSandbox(idleSess.sessionId)).toBeNull();
 
-    // Cold-starting the reclaimed idle session restores its initial files transparently
+    // Reading a reclaimed idle session serves its initial files straight from PG snapshot WITHOUT cold-starting!
+    const containersBeforeIdleRead = cluster.containers.size;
     const restoredFiles = await readReplica.getSessionFiles(idleSess.sessionId);
     expect(restoredFiles.files).toEqual([
       {
@@ -1225,6 +1254,8 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
         content: 'saved-before-reclaim',
       },
     ]);
+    expect(cluster.containers.size).toBe(containersBeforeIdleRead);
+    expect(await readReplica.getActiveSandbox(idleSess.sessionId)).toBeNull();
 
     releaseLive();
     await liveManager.waitForBackgroundRuns();
@@ -1362,9 +1393,7 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
     await manager.sendMessage(s1.sessionId, 'turn 2');
     await turnPausedPromise;
 
-    const liveHandle = await (manager as any).sandboxManager.ensureForSession(s1.sessionId, {
-      allowColdStart: false,
-    });
+    const liveHandle = await (manager as any).sandboxManager.ensureForSession(s1.sessionId);
     expect(liveHandle.id).toBeTruthy();
     liveHandle.detach();
 
@@ -1374,7 +1403,7 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
     const s1Msgs = await manager.listMessages(s1.sessionId);
     expect(s1Msgs.at(-1)?.content).toBe('read:v2-unsnapshotted->v2-during-turn');
 
-    // Verify stale snapshot refresh explicitly: mutate s1 container again, reclaim, cold-start via getSessionFiles
+    // Verify stale snapshot refresh explicitly: mutate s1 container again, reclaim, then read strictly from PG snapshot
     const s1Active = (await manager.getActiveSandbox(s1.sessionId))!;
     cluster.containers.get(s1Active.id)!.files.set('/workspace/state.txt', 'v3-refreshed');
     failExportSessionIds.delete(sFailBackup.sessionId);
@@ -1384,12 +1413,16 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
     });
     expect(reclaimed2.some((r) => r.sessionId === s1.sessionId)).toBe(true);
 
+    const containersBeforeSnapRead = cluster.containers.size;
     const restored = await manager.getSessionFiles(s1.sessionId);
     expect(restored.files.find((f) => f.path === 'state.txt')?.content).toBe('v3-refreshed');
+    expect(cluster.containers.size).toBe(containersBeforeSnapRead);
+    expect(await manager.getActiveSandbox(s1.sessionId)).toBeNull();
 
     // 3. shutdown() drains in-flight provisionInitial without leaking its candidate container
     //    and leaves already-ACTIVE sessions untouched (pure stateless replica shutdown)
-    const activeBeforeShutdown = (await manager.getActiveSandbox(s1.sessionId))!;
+    const activeSessForShutdown = await manager.createSession({ files: { 'keep.txt': 'alive' } });
+    const activeBeforeShutdown = (await manager.getActiveSandbox(activeSessForShutdown.sessionId))!;
     blockStartForNext = true;
     const inflightCreate = manager.createSession({ files: { 'late.txt': 'x' } });
     await blockedStartEnteredPromise;
@@ -1400,7 +1433,7 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
     await expect(inflightCreate).rejects.toBeInstanceOf(SessionStateError);
     await shutdownPromise;
 
-    // Candidate started during shutdown was immediately cleaned up; already-ACTIVE s1 container stays running
+    // Candidate started during shutdown was immediately cleaned up; already-ACTIVE container stays running
     expect(cluster.containers.get(activeBeforeShutdown.id)?.running).toBe(true);
     expect(await manager.countActiveSandboxes()).toBe(1);
     for (const [id, ctr] of cluster.containers.entries()) {
@@ -1569,39 +1602,58 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
     expect(stoppedReclaimed).toEqual([{ sessionId: sExited.sessionId, sandboxId: sExited.sandboxId }]);
     expect(cluster.containers.get(sExited.sandboxId)?.removed).toBe(true);
     expect((await sandboxRepo.findById(sExited.sandboxId))?.status).toBe('DESTROYED');
-    // Cold-starting after stopped-container reclaim restores the salvaged file!
+    // Reading after stopped-container reclaim serves the salvaged file straight from PG snapshot (zero cold-start!)
+    const countBeforeSalvageRead = cluster.containers.size;
     const afterSalvageReclaim = await manager.getSessionFiles(sExited.sessionId);
     expect(afterSalvageReclaim.files.find((f) => f.path === 'oom.txt')?.content).toBe(
       'salvaged-from-stopped'
     );
+    expect(cluster.containers.size).toBe(countBeforeSalvageRead);
+    expect(await manager.getActiveSandbox(sExited.sessionId)).toBeNull();
 
-    // 3c. ensureForSession also salvages `/workspace` directly from a stopped container before replacing it
+    // 3c. Stopped container read via getSessionFiles is strictly read-only (reads overlay without replacing container),
+    //     while sendMessage (ensureForSession) salvages `/workspace` into a replacement container and removes the stopped one.
     const sStoppedEnsure = await manager.createSession({ files: { 'edit.txt': 'before' } });
     cluster.containers.get(sStoppedEnsure.sandboxId)!.files.set('/workspace/edit.txt', 'unsaved-crash-edit');
     cluster.containers.get(sStoppedEnsure.sandboxId)!.running = false;
-    const recoveredFromStopped = await manager.getSessionFiles(sStoppedEnsure.sessionId);
-    expect(recoveredFromStopped.files.find((f) => f.path === 'edit.txt')?.content).toBe(
+
+    const countBeforeStoppedRead = cluster.containers.size;
+    const readFromStopped = await manager.getSessionFiles(sStoppedEnsure.sessionId);
+    expect(readFromStopped.files.find((f) => f.path === 'edit.txt')?.content).toBe(
+      'unsaved-crash-edit'
+    );
+    expect(cluster.containers.size).toBe(countBeforeStoppedRead);
+    expect(cluster.containers.get(sStoppedEnsure.sandboxId)?.removed).toBe(false);
+
+    await manager.sendMessage(sStoppedEnsure.sessionId, 'continue after stop');
+    await manager.waitForBackgroundRuns();
+    const afterTurnFiles = await manager.getSessionFiles(sStoppedEnsure.sessionId);
+    expect(afterTurnFiles.files.find((f) => f.path === 'edit.txt')?.content).toBe(
       'unsaved-crash-edit'
     );
     expect(cluster.containers.get(sStoppedEnsure.sandboxId)?.removed).toBe(true);
     expect((await sandboxRepo.findById(sStoppedEnsure.sandboxId))?.status).toBe('DESTROYED');
 
-    // 3d. Oversize stopped container fails closed on BOTH ensureForSession and reclaimIdleSandboxes
+    // 3d. Oversize stopped container fails closed on BOTH getSessionFiles and ensureForSession
     //     without deleting or replacing the stopped container's disk state.
     const smallLimitManager = new CodePilotSessionManager({
       db,
       lockManager,
       eventCache,
       sandboxFactory: cluster.createFactory(),
-      maxSnapshotBytes: 32,
+      maxSnapshotBytes: 64,
       agentRunner: async () => ({ outcome: 'completed', assistantText: 'ok' }),
     });
-    const sOversizeStopped = await smallLimitManager.createSession({ files: { 'big.txt': 'x'.repeat(128) } });
+    const sOversizeStopped = await smallLimitManager.createSession();
+    cluster.containers.get(sOversizeStopped.sandboxId)!.files.set('/workspace/big.txt', 'x'.repeat(256));
     cluster.containers.get(sOversizeStopped.sandboxId)!.running = false;
     const containersBeforeOversize = cluster.containers.size;
     await expect(smallLimitManager.getSessionFiles(sOversizeStopped.sessionId)).rejects.toThrow(
       SandboxSnapshotTooLargeError
     );
+    await expect(
+      (smallLimitManager as any).sandboxManager.ensureForSession(sOversizeStopped.sessionId)
+    ).rejects.toThrow(SandboxSnapshotTooLargeError);
     expect(cluster.containers.size).toBe(containersBeforeOversize);
     expect((await smallLimitManager.getActiveSandbox(sOversizeStopped.sessionId))?.id).toBe(
       sOversizeStopped.sandboxId
@@ -1697,6 +1749,15 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
     });
     const peerFiles = await peerReplica.getSessionFiles(sKeepActive.sessionId);
     expect(peerFiles.files.find((f) => f.path === 'live.txt')?.content).toBe('still-running');
+
+    // Concurrent destroy before snapshot fallback rejects with SessionStateError (never returns empty [])
+    const sConcurrentDestroy = await peerReplica.createSession({ files: { 'c.txt': 'ok' } });
+    cluster.containers.get(sConcurrentDestroy.sandboxId)!.running = false;
+    cluster.containers.get(sConcurrentDestroy.sandboxId)!.removed = true;
+    await peerReplica.destroySession(sConcurrentDestroy.sessionId);
+    await expect(
+      (peerReplica as any).sandboxManager.readSessionFiles(sConcurrentDestroy.sessionId)
+    ).rejects.toThrow(SessionStateError);
 
     const peerSwept = await peerReplica.sweepReclaimingSandboxes();
     expect(peerSwept).toEqual([

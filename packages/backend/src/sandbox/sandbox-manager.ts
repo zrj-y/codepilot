@@ -9,7 +9,9 @@ import {
   DEFAULT_IDLE_TIMEOUT_MS,
   DEFAULT_MAX_SNAPSHOT_BYTES,
   HardenedDockerSandbox,
+  extractWorkspaceFilesFromTar,
   type TerminalChunkEvent,
+  type WorkspaceSnapshotFile,
 } from './docker-sandbox.js';
 
 export type SandboxFactory = (options: {
@@ -157,6 +159,108 @@ export class SandboxManager {
     return this.trackOperation(op);
   }
 
+  /**
+   * Strictly read-only workspace file inspection (CQS): NEVER starts containers, NEVER activates
+   * or replaces `sandboxes` rows, and NEVER mutates `sessions.updated_at`.
+   * - If an `ACTIVE` container is running (`'attached'`), reads live files directly (while
+   *   atomically advancing `sandboxes.last_active_at` under the `sessions` root row lock).
+   * - If the `ACTIVE` container is `'stopped'`, reads directly from its overlay archive via
+   *   `exportWorkspaceSnapshotById` (Fail-Closed on oversize or Docker daemon errors).
+   * - If no `ACTIVE` container exists or Docker reports `'not_found'`, extracts files directly
+   *   from the persisted PostgreSQL `workspace_snapshots` tar archive in memory.
+   */
+  public async readSessionFiles(sessionId: string): Promise<WorkspaceSnapshotFile[]> {
+    if (this.shuttingDown) {
+      throw new SessionStateError('SessionManager is shutting down.');
+    }
+
+    return this.trackOperation(
+      (async () => {
+        const readyState = await this.taskCoordinator.getReadySessionActiveSandbox(sessionId);
+        if (readyState.status !== 'ready') {
+          throw new SessionStateError(
+            `Session ${sessionId} is not ready (status=${readyState.sessionStatus}).`
+          );
+        }
+
+        let currentActive = readyState.activeSandbox;
+        let containerConfirmedGone = currentActive === null;
+
+        for (let attempt = 0; attempt < 2 && currentActive; attempt += 1) {
+          const res = await this.attachAndVerifyActive(sessionId, currentActive.id);
+          switch (res.status) {
+            case 'attached': {
+              const entries = await res.sandbox.listFiles();
+              const files: WorkspaceSnapshotFile[] = [];
+              for (const entry of entries) {
+                const content = await res.sandbox.readFileOrNull(entry.path);
+                if (content !== null) {
+                  files.push({
+                    path: entry.path,
+                    size: Buffer.byteLength(content, 'utf8'),
+                    content,
+                  });
+                }
+              }
+              return files.sort((a, b) => a.path.localeCompare(b.path));
+            }
+            case 'stopped': {
+              const readHandle = this.createHandle(sessionId);
+              const archive = await readHandle.exportWorkspaceSnapshotById(
+                currentActive.id,
+                this.maxSnapshotBytes
+              );
+              const postState = await this.taskCoordinator.getReadySessionActiveSandbox(sessionId);
+              if (postState.status !== 'ready') {
+                throw new SessionStateError(
+                  `Session ${sessionId} is not ready (status=${postState.sessionStatus}).`
+                );
+              }
+              if (postState.activeSandbox && postState.activeSandbox.id !== currentActive.id) {
+                currentActive = postState.activeSandbox;
+                continue;
+              }
+              if (archive && postState.activeSandbox?.id === currentActive.id) {
+                return extractWorkspaceFilesFromTar(archive);
+              }
+              // Container either vanished (404) or was reclaimed into PG snapshot while reading
+              containerConfirmedGone = true;
+              break;
+            }
+            case 'not_found':
+              containerConfirmedGone = true;
+              break;
+            case 'changed':
+              currentActive = res.latestActive;
+              if (currentActive === null) {
+                containerConfirmedGone = true;
+                break;
+              }
+              continue;
+          }
+          break;
+        }
+
+        if (!containerConfirmedGone) {
+          throw new SessionStateError(
+            `Sandbox for session ${sessionId} changed concurrently before files could be read.`
+          );
+        }
+
+        const snapState = await this.taskCoordinator.readReadySessionSnapshot(sessionId);
+        if (snapState.status !== 'ready') {
+          throw new SessionStateError(
+            `Session ${sessionId} is not ready (status=${snapState.sessionStatus}).`
+          );
+        }
+        if (!snapState.snapshot) {
+          return [];
+        }
+        return extractWorkspaceFilesFromTar(snapState.snapshot.archiveBytes);
+      })()
+    );
+  }
+
   private async attachAndVerifyActive(
     sessionId: string,
     expectedSandboxId: string
@@ -204,25 +308,21 @@ export class SandboxManager {
   }
 
   /**
-   * Returns a fresh ephemeral handle bound to the session's `ACTIVE` running container:
+   * Returns a fresh ephemeral handle bound to the session's `ACTIVE` running container
+   * (execution/write path called under the per-session Redis lock):
    * 1. Queries `TaskCoordinator` for the `ACTIVE` row, attaches to Docker, and atomically
    *    verifies + renews `last_active_at` under the `sessions` root row lock.
    * 2. When Docker confirms `'stopped'`, salvages `/workspace` directly from the exited
    *    container's filesystem before replacing it (Fail-Closed on any export failure including
    *    `SandboxSnapshotTooLargeError`, so unsaved files on disk are never silently deleted).
-   * 3. When no `ACTIVE` container exists or Docker confirms `'not_found'` / `'stopped'` and
-   *    `allowColdStart` is true, starts a fresh container, restores the workspace snapshot,
-   *    and atomically activates it via `TaskCoordinator.activateSandbox`.
+   * 3. When no `ACTIVE` container exists or Docker confirms `'not_found'` / `'stopped'`,
+   *    starts a fresh container, restores the workspace snapshot, and atomically activates it
+   *    via `TaskCoordinator.activateSandbox`.
    */
-  public async ensureForSession(
-    sessionId: string,
-    options: { allowColdStart?: boolean } = {}
-  ): Promise<HardenedDockerSandbox> {
+  public async ensureForSession(sessionId: string): Promise<HardenedDockerSandbox> {
     if (this.shuttingDown) {
       throw new SessionStateError('SessionManager is shutting down.');
     }
-
-    const allowColdStart = options.allowColdStart ?? true;
 
     return this.trackOperation(
       (async () => {
@@ -265,12 +365,6 @@ export class SandboxManager {
         if (currentActive !== null && deadState === null) {
           throw new SessionStateError(
             `Sandbox for session ${sessionId} changed concurrently before attach could complete.`
-          );
-        }
-
-        if (!allowColdStart) {
-          throw new SessionStateError(
-            `Sandbox container for session ${sessionId} is unavailable while a task is actively running.`
           );
         }
 

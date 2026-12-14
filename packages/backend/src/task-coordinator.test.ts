@@ -996,6 +996,18 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
     expect(activated1.replacedSandbox).toBeNull();
     expect(activated1.snapshot?.archiveBytes.toString()).toBe('initial-tar');
 
+    // Single-statement LEFT JOIN reads return consistent ready state, active sandbox, and snapshot
+    const readyActive = await coordinator.getReadySessionActiveSandbox('sess_sb');
+    expect(readyActive.status).toBe('ready');
+    if (readyActive.status === 'ready') {
+      expect(readyActive.activeSandbox?.id).toBe('ctr_1');
+    }
+    const readySnap = await coordinator.readReadySessionSnapshot('sess_sb');
+    expect(readySnap.status).toBe('ready');
+    if (readySnap.status === 'ready') {
+      expect(readySnap.snapshot?.archiveBytes.toString()).toBe('initial-tar');
+    }
+
     // 2. CAS conflicts prevent duplicate activation when another container is ACTIVE
     const conflictNull = await coordinator.activateSandbox({
       sessionId: 'sess_sb',
