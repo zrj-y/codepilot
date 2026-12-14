@@ -22,6 +22,7 @@ import {
   type SessionContextEntryRecord,
   type SessionRecord,
   type SessionRepository,
+  type SessionStatus,
   type SnapshotRepository,
   type TaskNodeRecord,
   type TaskNodeRepository,
@@ -321,9 +322,13 @@ export type BeginReclaimIdleSandboxResult =
         | 'task_running';
     };
 
+export type VerifyAndTouchActiveSandboxResult =
+  | { status: 'active'; sandbox: SandboxRecord }
+  | { status: 'session_not_ready'; sessionStatus: SessionStatus | 'missing' }
+  | { status: 'changed'; activeSandbox: SandboxRecord | null };
+
 export interface DestroySessionResult {
   session: SessionRecord;
-  previousSandboxId: string | null;
   /** All sandboxes belonging to this session that still need Docker teardown (`status = 'RECLAIMING'`). */
   reclaimingSandboxes: SandboxRecord[];
   cancelledTask: TaskRecord | null;
@@ -492,35 +497,6 @@ export class TaskCoordinator {
     });
   }
 
-  public async markSessionReady(
-    sessionId: string,
-    sandboxId: string,
-    now?: number
-  ): Promise<SessionRecord | null> {
-    return this.sessions.markReady(sessionId, sandboxId, now ?? Date.now());
-  }
-
-  public async rebindSandbox(
-    sessionId: string,
-    sandboxId: string,
-    expectedSandboxId: string | null,
-    now?: number
-  ): Promise<SessionRecord | null> {
-    return this.sessions.rebindSandbox(sessionId, sandboxId, expectedSandboxId, now ?? Date.now());
-  }
-
-  public async detachSandbox(
-    sessionId: string,
-    expectedSandboxId: string,
-    now?: number | null
-  ): Promise<SessionRecord | null> {
-    return this.sessions.detachSandbox(
-      sessionId,
-      expectedSandboxId,
-      now === null ? null : (now ?? Date.now())
-    );
-  }
-
   /**
    * Atomically activates a Docker sandbox for `sessionId` under the `sessions` root row lock:
    * - On a `CREATING` session (with `expectedActiveSandboxId === undefined`): transitions
@@ -528,7 +504,7 @@ export class TaskCoordinator {
    *   `initialSnapshot`.
    * - On a `READY` session: enforces CAS against `expectedActiveSandboxId` (`null`/`undefined`
    *   requires no currently `ACTIVE` sandbox; a `string` transitions that matching `ACTIVE`
-   *   sandbox to `RECLAIMING` before inserting the new `ACTIVE` row).
+   *   sandbox to `RECLAIMING` before inserting the new `ACTIVE` row) without touching `sessions.updated_at`.
    */
   public async activateSandbox(input: ActivateSandboxInput): Promise<ActivateSandboxResult> {
     this.assertSnapshotSize(input.sessionId, input.initialSnapshot);
@@ -543,13 +519,6 @@ export class TaskCoordinator {
       }
 
       const currentActive = await this.sandboxes.findActiveBySession(input.sessionId, tx);
-      const currentActiveId = currentActive?.id ?? null;
-      if (session.sandboxId !== currentActiveId) {
-        throw new TaskStateTransitionError(
-          input.sessionId,
-          `Cannot activate sandbox "${input.sandboxId}": sessions.sandbox_id ("${session.sandboxId ?? 'null'}") is out of sync with active sandbox row ("${currentActiveId ?? 'null'}").`
-        );
-      }
 
       if (session.status === 'CREATING') {
         if (input.expectedActiveSandboxId !== undefined) {
@@ -559,7 +528,7 @@ export class TaskCoordinator {
           );
         }
 
-        const readySession = await this.sessions.markReady(input.sessionId, input.sandboxId, ts, tx);
+        const readySession = await this.sessions.markReady(input.sessionId, ts, tx);
         if (!readySession) {
           throw new TaskStateTransitionError(
             input.sessionId,
@@ -636,15 +605,6 @@ export class TaskCoordinator {
         tx
       );
 
-      const reboundSession =
-        (await this.sessions.rebindSandbox(
-          input.sessionId,
-          input.sandboxId,
-          session.sandboxId,
-          ts,
-          tx
-        )) ?? session;
-
       const snapshot = input.initialSnapshot
         ? await this.snapshots.upsert(
             {
@@ -659,7 +619,7 @@ export class TaskCoordinator {
 
       return {
         status: 'activated',
-        session: reboundSession,
+        session,
         sandbox,
         replacedSandbox,
         snapshot,
@@ -671,7 +631,7 @@ export class TaskCoordinator {
    * Two-phase idle container reclamation gate executed atomically under the `sessions` root row lock:
    * verifies `session.status === 'READY'`, `sandbox` is still `ACTIVE` with `lastActiveAt <= idleCutoffMs`,
    * and no `RUNNING` task exists (preventing split-brain teardown even after Redis lock loss).
-   * Atomically persists `workspaceSnapshot` (if provided) and transitions `ACTIVE -> RECLAIMING`
+   * Atomically persists `workspaceSnapshot` (`mode: 'live'`) and transitions `ACTIVE -> RECLAIMING`
    * without touching `sessions.updated_at`.
    */
   public async beginReclaimIdleSandbox(
@@ -725,9 +685,6 @@ export class TaskCoordinator {
         return { status: 'skipped', reason: 'sandbox_not_active' };
       }
 
-      // Keep legacy `sessions.sandbox_id` in sync without bumping `sessions.updated_at`
-      await this.sessions.detachSandbox(input.sessionId, activeSandbox.id, null, tx);
-
       return {
         status: 'reclaiming',
         sandbox: reclaiming,
@@ -755,6 +712,39 @@ export class TaskCoordinator {
     now?: number
   ): Promise<SandboxRecord | null> {
     return this.sandboxes.touchLastActive(sandboxId, now ?? Date.now());
+  }
+
+  /**
+   * Atomically verifies under the `sessions` root row lock (`FOR UPDATE`) that `sessionId`
+   * is still `READY` and `sandboxId` is still its `ACTIVE` sandbox, advancing `last_active_at`
+   * in the same transaction so `beginReclaimIdleSandbox` cannot race between check and renewal.
+   */
+  public async verifyAndTouchActiveSandbox(
+    sessionId: string,
+    sandboxId: string,
+    now?: number
+  ): Promise<VerifyAndTouchActiveSandboxResult> {
+    const ts = now ?? Date.now();
+    return this.withLockedSession(sessionId, async (tx, session) => {
+      if (!session || session.status !== 'READY') {
+        return {
+          status: 'session_not_ready',
+          sessionStatus: session?.status ?? 'missing',
+        };
+      }
+
+      const activeSandbox = await this.sandboxes.findActiveBySession(sessionId, tx);
+      if (!activeSandbox || activeSandbox.id !== sandboxId) {
+        return { status: 'changed', activeSandbox };
+      }
+
+      const touched = await this.sandboxes.touchLastActive(sandboxId, ts, tx);
+      if (!touched) {
+        return { status: 'changed', activeSandbox: null };
+      }
+
+      return { status: 'active', sandbox: touched };
+    });
   }
 
   public async saveWorkspaceSnapshot(
@@ -815,7 +805,6 @@ export class TaskCoordinator {
       }
       const allSessionSandboxes = await this.sandboxes.listBySession(sessionId, tx);
       const reclaimingSandboxes = allSessionSandboxes.filter((sb) => sb.status === 'RECLAIMING');
-      const previousSandboxId = activeSandbox?.id ?? session.sandboxId;
 
       const destroyedSession = await this.sessions.markDestroyed(sessionId, ts, tx);
       if (!destroyedSession) {
@@ -857,7 +846,6 @@ export class TaskCoordinator {
 
       return {
         session: destroyedSession,
-        previousSandboxId,
         reclaimingSandboxes,
         cancelledTask,
         cancelledNodes,

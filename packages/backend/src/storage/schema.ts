@@ -34,7 +34,6 @@ export const bytea = customType<{ data: Buffer; driverData: Buffer | Uint8Array 
 
 export const sessions = pgTable('sessions', {
   id: text('id').primaryKey(),
-  sandboxId: text('sandbox_id'),
   status: text('status').$type<SessionStatus>().notNull(),
   activeTaskId: text('active_task_id'),
   repoUrl: text('repo_url'),
@@ -180,13 +179,13 @@ export const schema = {
 export const SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
-    sandbox_id TEXT,
     status TEXT NOT NULL,
     active_task_id TEXT,
     repo_url TEXT,
     created_at BIGINT NOT NULL,
     updated_at BIGINT NOT NULL
   )`,
+  `ALTER TABLE sessions DROP COLUMN IF EXISTS sandbox_id`,
   `CREATE TABLE IF NOT EXISTS sandboxes (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,

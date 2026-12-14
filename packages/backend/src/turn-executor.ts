@@ -317,7 +317,7 @@ export class TurnExecutor {
         throw new Error('Agent run was aborted.');
       }
 
-      const sandbox = await this.sandboxManager.ensureForSession(latestSession);
+      const sandbox = await this.sandboxManager.ensureForSession(sessionId);
       const defaultRepo: ParsedGithubRepo | undefined = latestSession.repoUrl
         ? parseGithubRepoUrl(latestSession.repoUrl)
         : undefined;
@@ -500,7 +500,7 @@ export class TurnExecutor {
         throw new Error('Approval resume was aborted.');
       }
 
-      const sandbox = await this.sandboxManager.ensureForSession(latestSession);
+      const sandbox = await this.sandboxManager.ensureForSession(session.id);
       const approval = parseApprovalNodeInput(approvalNode);
 
       let execOutcome: ApprovalExecOutcome | undefined;

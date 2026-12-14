@@ -10,6 +10,7 @@ import {
   type ReclaimIdleSandboxesOptions,
   type ReclaimedSandboxRecord,
   type SandboxFactory,
+  type SweepReclaimingSandboxesOptions,
 } from './sandbox/sandbox-manager.js';
 import {
   ApprovalConflictError,
@@ -22,6 +23,7 @@ import {
 import {
   ContextEntryRepository,
   MessageRepository,
+  SandboxRepository,
   SessionRepository,
   SnapshotRepository,
   TaskNodeRepository,
@@ -32,6 +34,7 @@ import {
   type Database,
   type EventCacheStore,
   type MessageRecord,
+  type SandboxRecord,
   type SessionEventListener,
   type SessionLockManager,
   type SessionRecord,
@@ -60,6 +63,7 @@ export type {
   ReclaimIdleSandboxesOptions,
   ReclaimedSandboxRecord,
   SandboxFactory,
+  SweepReclaimingSandboxesOptions,
 } from './sandbox/sandbox-manager.js';
 
 export interface SessionManagerMetricsHooks {
@@ -101,7 +105,11 @@ export interface SessionFileContent {
 }
 
 export interface ShutdownOptions {
-  /** Whether to stop & remove locally tracked Docker containers (default: true). */
+  /**
+   * Whether to force-remove locally created containers that are still `ACTIVE` (default: false).
+   * Keep `false` during rolling multi-replica restarts so active containers used by other replicas
+   * are never disrupted; pass `true` only for single-node or test cleanup.
+   */
   destroySandboxes?: boolean;
 }
 
@@ -117,6 +125,7 @@ function generateId(prefix: string): string {
  */
 export class CodePilotSessionManager {
   private readonly sessions: SessionRepository;
+  private readonly sandboxes: SandboxRepository;
   private readonly tasks: TaskRepository;
   private readonly taskNodes: TaskNodeRepository;
   private readonly messages: MessageRepository;
@@ -137,6 +146,7 @@ export class CodePilotSessionManager {
 
   constructor(options: CodePilotSessionManagerOptions) {
     this.sessions = new SessionRepository(options.db);
+    this.sandboxes = new SandboxRepository(options.db);
     this.tasks = new TaskRepository(options.db);
     this.taskNodes = new TaskNodeRepository(options.db);
     this.messages = new MessageRepository(options.db);
@@ -159,6 +169,7 @@ export class CodePilotSessionManager {
       new TaskCoordinator({
         db: options.db,
         sessions: this.sessions,
+        sandboxes: this.sandboxes,
         tasks: this.tasks,
         taskNodes: this.taskNodes,
         messages: this.messages,
@@ -186,7 +197,7 @@ export class CodePilotSessionManager {
 
     this.sandboxManager = new SandboxManager({
       sessions: this.sessions,
-      tasks: this.tasks,
+      sandboxes: this.sandboxes,
       snapshots,
       taskCoordinator: this.taskCoordinator,
       lockManager: this.lockManager,
@@ -602,7 +613,9 @@ export class CodePilotSessionManager {
   ): Promise<DestroySessionResult | null> {
     const destroyed = await this.taskCoordinator.destroySession(sessionId, reason);
     this.sessionAbortControllers.get(sessionId)?.abort(new Error(reason));
-    await this.sandboxManager.teardownForSession(sessionId, destroyed?.previousSandboxId ?? null);
+    if (destroyed && destroyed.reclaimingSandboxes.length > 0) {
+      await this.sandboxManager.teardownSandboxes(destroyed.reclaimingSandboxes);
+    }
 
     if (destroyed) {
       await this.flushEvents(sessionId).catch(() => {});
@@ -636,7 +649,7 @@ export class CodePilotSessionManager {
   }
 
   /**
-   * Reclaims idle Docker containers across replicas using PostgreSQL timestamps and
+   * Reclaims idle Docker containers across replicas using PostgreSQL `sandboxes` state and
    * per-session Redis locks (never touches sessions with an active `RUNNING` task).
    */
   public reclaimIdleSandboxes(
@@ -646,6 +659,19 @@ export class CodePilotSessionManager {
       return Promise.resolve([]);
     }
     return this.sandboxManager.reclaimIdleSandboxes(options);
+  }
+
+  /**
+   * Retries Docker teardown for any `RECLAIMING` sandboxes left behind by prior transient
+   * `destroy()` failures, container replacements, or crashed `destroySession()` calls.
+   */
+  public sweepReclaimingSandboxes(
+    options?: SweepReclaimingSandboxesOptions
+  ): Promise<ReclaimedSandboxRecord[]> {
+    if (this.shuttingDown) {
+      return Promise.resolve([]);
+    }
+    return this.sandboxManager.sweepReclaimingSandboxes(options);
   }
 
   public async subscribeEvents(
@@ -676,7 +702,7 @@ export class CodePilotSessionManager {
       ? await this.tasks.findById(session.activeTaskId)
       : null;
     const allowColdStart = activeTask?.status !== 'RUNNING';
-    const sandbox = await this.sandboxManager.ensureForSession(session, { allowColdStart });
+    const sandbox = await this.sandboxManager.ensureForSession(sessionId, { allowColdStart });
     const entries = await sandbox.listFiles();
     const files: SessionFileContent[] = [];
 
@@ -694,6 +720,10 @@ export class CodePilotSessionManager {
 
   public getSession(sessionId: string): Promise<SessionRecord | null> {
     return this.sessions.findById(sessionId);
+  }
+
+  public getActiveSandbox(sessionId: string): Promise<SandboxRecord | null> {
+    return this.sandboxes.findActiveBySession(sessionId);
   }
 
   public listSessions(limit = 50): Promise<SessionRecord[]> {

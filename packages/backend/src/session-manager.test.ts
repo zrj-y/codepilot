@@ -180,6 +180,7 @@ interface FakeContainerRecord {
   id: string;
   sessionId: string;
   running: boolean;
+  removed: boolean;
   files: Map<string, string>;
 }
 
@@ -233,7 +234,13 @@ class FakeSandboxCluster {
               files.set(norm, v);
             }
           }
-          cluster.containers.set(id, { id, sessionId: opts.sessionId, running: true, files });
+          cluster.containers.set(id, {
+            id,
+            sessionId: opts.sessionId,
+            running: true,
+            removed: false,
+            files,
+          });
           boundId = id;
           return id;
         },
@@ -242,7 +249,7 @@ class FakeSandboxCluster {
         },
         async attach(containerId: string) {
           const rec = cluster.containers.get(containerId);
-          if (!rec || !rec.running || rec.sessionId !== opts.sessionId) {
+          if (!rec || rec.removed || !rec.running || rec.sessionId !== opts.sessionId) {
             return false;
           }
           boundId = containerId;
@@ -320,7 +327,25 @@ class FakeSandboxCluster {
             const rec = cluster.containers.get(boundId);
             if (rec) {
               rec.running = false;
+              rec.removed = true;
             }
+          }
+        },
+        async removeById(containerId: string) {
+          const rec = cluster.containers.get(containerId);
+          if (!rec || rec.removed) {
+            return;
+          }
+          if (rec.sessionId !== opts.sessionId) {
+            throw new Error(
+              `Refusing to remove container ${containerId}: labels do not match managed session ${opts.sessionId}.`
+            );
+          }
+          rec.running = false;
+          rec.removed = true;
+          if (boundId === containerId) {
+            boundId = null;
+            destroyed = true;
           }
         },
       };
@@ -578,9 +603,10 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
 
     // Fresh container was spun up & snapshot restored RELEASE.md from PG BYTEA
     const refreshedSession = await replicaB.getSession(sessionId);
+    const activeSandbox = await replicaB.getActiveSandbox(sessionId);
     expect(refreshedSession?.activeTaskId).toBeNull();
-    expect(refreshedSession?.sandboxId).not.toBe(originalContainerId);
-    expect(refreshedSession?.sandboxId).toBeTruthy();
+    expect(activeSandbox?.id).not.toBe(originalContainerId);
+    expect(activeSandbox?.id).toBeTruthy();
 
     const filesAfter = await replicaB.getSessionFiles(sessionId);
     expect(filesAfter.files.find((f) => f.path === 'RELEASE.md')?.content).toBe('v1.0\n');
@@ -980,7 +1006,7 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
       events.slice(eventCountAfterDestroy).some((e) => e.type === 'done' && e.payload.status === 'FAILED')
     ).toBe(false);
 
-    // 2. Cold-start retries CAS against null if async idle-detach cleared sandbox_id mid-start
+    // 2. Cold-start retries CAS against null if async idle-reclaim marked the dead sandbox RECLAIMING mid-start
     let detachTriggered = false;
     const raceManager = new CodePilotSessionManager({
       db,
@@ -993,11 +1019,10 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
           const id = await origStart(initialFiles);
           if (!initialFiles && !detachTriggered) {
             detachTriggered = true;
-            // Simulate concurrent idle-destroy detaching the dead container while cold-starting
-            const sess = await raceManager.getSession(opts.sessionId);
-            if (sess?.sandboxId) {
-              const { SessionRepository } = await import('./storage/index.js');
-              await new SessionRepository(db).detachSandbox(opts.sessionId, sess.sandboxId);
+            const active = await raceManager.getActiveSandbox(opts.sessionId);
+            if (active) {
+              const { SandboxRepository } = await import('./storage/index.js');
+              await new SandboxRepository(db).markReclaiming(active.id);
             }
           }
           return id;
@@ -1025,10 +1050,10 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
           const id = await origStart(initialFiles);
           if (!initialFiles && !replicaDetachTriggered) {
             replicaDetachTriggered = true;
-            const sess = await replicaC.getSession(opts.sessionId);
-            if (sess?.sandboxId) {
-              const { SessionRepository } = await import('./storage/index.js');
-              await new SessionRepository(db).detachSandbox(opts.sessionId, sess.sandboxId);
+            const active = await replicaC.getActiveSandbox(opts.sessionId);
+            if (active) {
+              const { SandboxRepository } = await import('./storage/index.js');
+              await new SandboxRepository(db).markReclaiming(active.id);
             }
           }
           return id;
@@ -1041,7 +1066,7 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
     const recoveredFiles = await replicaC.getSessionFiles(raceSess.sessionId);
     expect(recoveredFiles.sessionId).toBe(raceSess.sessionId);
     expect(replicaDetachTriggered).toBe(true);
-    expect((await replicaC.getSession(raceSess.sessionId))?.sandboxId).toBeTruthy();
+    expect((await replicaC.getActiveSandbox(raceSess.sessionId))?.id).toBeTruthy();
 
     // 3. shutdown() rejects new sendMessage immediately
     await replicaC.shutdown();
@@ -1122,7 +1147,7 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
     expect(allTasks.find((t) => t.id === accepted.taskId)?.status).toBe('COMPLETED');
 
     // 2. PG-backed idle reclamation:
-    //    - Reclaims idle sessions (saving initial files snapshot if absent) & clears sandbox_id
+    //    - Reclaims idle sessions (saving initial files snapshot if absent) & marks sandbox DESTROYED
     //    - Never reclaims a session with an actively RUNNING turn
     const idleSess = await manager.createSession({ files: { 'init.txt': 'saved-before-reclaim' } });
     const futureNow = Date.now() + 20 * 60 * 1000;
@@ -1165,7 +1190,7 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
     });
     expect(reclaimed.map((r) => r.sessionId)).toEqual([idleSess.sessionId]);
     expect(cluster.containers.get(idleSess.sandboxId)?.running).toBe(false);
-    expect((await readReplica.getSession(idleSess.sessionId))?.sandboxId).toBeNull();
+    expect(await readReplica.getActiveSandbox(idleSess.sessionId)).toBeNull();
 
     // Cold-starting the reclaimed idle session restores its initial files transparently
     const restoredFiles = await readReplica.getSessionFiles(idleSess.sessionId);
@@ -1305,28 +1330,26 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
     expect(reclaimed.map((r) => r.sessionId)).toEqual([s1.sessionId]);
     expect(cluster.containers.get(s1.sandboxId)?.running).toBe(false);
     expect(cluster.containers.get(sFailBackup.sandboxId)?.running).toBe(true);
-    expect((await manager.getSession(sFailBackup.sessionId))?.sandboxId).toBe(
+    expect((await manager.getActiveSandbox(sFailBackup.sessionId))?.id).toBe(
       sFailBackup.sandboxId
     );
 
     // Reclaiming s1 did NOT bump s1.updatedAt to futureNow
     const s1AfterReclaim = await manager.getSession(s1.sessionId);
-    expect(s1AfterReclaim?.sandboxId).toBeNull();
+    expect(await manager.getActiveSandbox(s1.sessionId)).toBeNull();
     expect(s1AfterReclaim?.updatedAt).toBe(s1Before?.updatedAt);
 
-    // 2. Stale ensureForSession caller during an active turn on a freshly cold-started container
-    //    must NOT detach or evict the running turn's live sandbox handle.
-    const staleSnapshot = { ...s1AfterReclaim! }; // sandboxId: null
+    // 2. Concurrent ensureForSession caller during an active turn gets an independent
+    //    ephemeral handle and cannot detach or disrupt the running turn's live sandbox handle.
     await manager.sendMessage(s1.sessionId, 'turn 2');
     await turnPausedPromise;
 
-    const liveHandle = await (manager as any).sandboxManager.ensureForSession(staleSnapshot, {
+    const liveHandle = await (manager as any).sandboxManager.ensureForSession(s1.sessionId, {
       allowColdStart: false,
     });
     expect(liveHandle.id).toBeTruthy();
+    liveHandle.detach();
 
-    // Also verify the cold-started container had restored the refreshed v2-unsnapshotted snapshot
-    // before turn 2 overwrote it (test via a separate reclaimed session with stale snapshot)
     resumeTurn();
     await manager.waitForBackgroundRuns();
 
@@ -1334,8 +1357,8 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
     expect(s1Msgs.at(-1)?.content).toBe('read:v2-unsnapshotted->v2-during-turn');
 
     // Verify stale snapshot refresh explicitly: mutate s1 container again, reclaim, cold-start via getSessionFiles
-    const s1Current = (await manager.getSession(s1.sessionId))!;
-    cluster.containers.get(s1Current.sandboxId!)!.files.set('/workspace/state.txt', 'v3-refreshed');
+    const s1Active = (await manager.getActiveSandbox(s1.sessionId))!;
+    cluster.containers.get(s1Active.id)!.files.set('/workspace/state.txt', 'v3-refreshed');
     failExportSessionIds.delete(sFailBackup.sessionId);
     const reclaimed2 = await manager.reclaimIdleSandboxes({
       idleTimeoutMs: 15 * 60 * 1000,
@@ -1351,7 +1374,7 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
     const inflightCreate = manager.createSession({ files: { 'late.txt': 'x' } });
     await blockedStartEnteredPromise;
 
-    const shutdownPromise = manager.shutdown();
+    const shutdownPromise = manager.shutdown({ destroySandboxes: true });
     releaseBlockedStart();
 
     await expect(inflightCreate).rejects.toBeInstanceOf(SessionStateError);
@@ -1361,9 +1384,220 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
     expect(activeSandboxCount).toBe(0);
     for (const ctr of cluster.containers.values()) {
       expect(ctr.running).toBe(false);
+      expect(ctr.removed).toBe(true);
     }
 
     await expect(manager.createSession()).rejects.toBeInstanceOf(SessionStateError);
     expect(await manager.reclaimIdleSandboxes()).toEqual([]);
+    expect(await manager.sweepReclaimingSandboxes()).toEqual([]);
+  });
+
+  it('aborts reclamation on lockSignal abort, keeps container ACTIVE on Docker attach error, removes stopped containers on RECLAIMING/dead retries, verifies active ID after remote attach, and preserves ACTIVE containers on default shutdown', async () => {
+    const { db, lockManager, eventCache } = await createInfra();
+    const cluster = new FakeSandboxCluster();
+    const baseFactory = cluster.createFactory();
+
+    const throwAttachForContainer = new Set<string>();
+    const stopThenFailRemoveForContainer = new Set<string>();
+    let swapOnFirstAttachSessionId: string | null = null;
+    let swapCallback: (() => Promise<void>) | null = null;
+    let abortOnExportController: AbortController | null = null;
+
+    const customFactory: SandboxFactory = (opts) => {
+      const sb = baseFactory(opts);
+      const origAttach = sb.attach.bind(sb);
+      const origRemoveById = sb.removeById.bind(sb);
+      const origExport = sb.exportWorkspaceSnapshot.bind(sb);
+
+      sb.attach = async (containerId: string) => {
+        if (throwAttachForContainer.has(containerId)) {
+          throw new Error('Docker daemon timeout');
+        }
+        const ok = await origAttach(containerId);
+        if (ok && swapOnFirstAttachSessionId === opts.sessionId && swapCallback) {
+          const cb = swapCallback;
+          swapCallback = null;
+          await cb();
+        }
+        return ok;
+      };
+      sb.removeById = async (containerId: string) => {
+        if (stopThenFailRemoveForContainer.has(containerId)) {
+          // Simulate real partial failure: stop() succeeded (Running=false), remove() failed (removed=false)
+          const rec = cluster.containers.get(containerId);
+          if (rec) {
+            rec.running = false;
+          }
+          throw new Error('Transient Docker remove failure after stop');
+        }
+        return origRemoveById(containerId);
+      };
+      sb.exportWorkspaceSnapshot = async (maxBytes) => {
+        const res = await origExport(maxBytes);
+        if (abortOnExportController) {
+          abortOnExportController.abort(new Error('Lock lease expired'));
+        }
+        return res;
+      };
+      return sb;
+    };
+
+    const manager = new CodePilotSessionManager({
+      db,
+      lockManager,
+      eventCache,
+      sandboxFactory: customFactory,
+      agentRunner: async () => ({ outcome: 'completed', assistantText: 'ok' }),
+    });
+
+    const { SandboxRepository } = await import('./storage/index.js');
+    const sandboxRepo = new SandboxRepository(db);
+    const futureNow = Date.now() + 30 * 60 * 1000;
+
+    // 1. Docker attach() throwing during reclaimIdleSandboxes must NOT treat container as dead
+    const sAttachErr = await manager.createSession({ files: { 'keep.txt': 'precious' } });
+    throwAttachForContainer.add(sAttachErr.sandboxId);
+
+    const reclaimAttachErr = await manager.reclaimIdleSandboxes({
+      idleTimeoutMs: 15 * 60 * 1000,
+      now: futureNow,
+    });
+    expect(reclaimAttachErr).toEqual([]);
+    expect((await manager.getActiveSandbox(sAttachErr.sessionId))?.id).toBe(sAttachErr.sandboxId);
+    expect(cluster.containers.get(sAttachErr.sandboxId)?.running).toBe(true);
+    throwAttachForContainer.delete(sAttachErr.sandboxId);
+
+    // 2. Lock lease abort during snapshot export prevents transition to RECLAIMING or removeById()
+    const origWithLock = lockManager.withSessionLock.bind(lockManager);
+    const lockAbortSpy = vi
+      .spyOn(lockManager, 'withSessionLock')
+      .mockImplementation(async (sid, fn, opts) => {
+        if (sid === sAttachErr.sessionId) {
+          const ac = new AbortController();
+          abortOnExportController = ac;
+          const value = await fn(ac.signal as any);
+          abortOnExportController = null;
+          return { acquired: true, value };
+        }
+        return origWithLock(sid, fn, opts);
+      });
+
+    const reclaimLockLost = await manager.reclaimIdleSandboxes({
+      idleTimeoutMs: 15 * 60 * 1000,
+      now: futureNow,
+    });
+    lockAbortSpy.mockRestore();
+    expect(reclaimLockLost).toEqual([]);
+    expect((await manager.getActiveSandbox(sAttachErr.sessionId))?.id).toBe(sAttachErr.sandboxId);
+    expect(cluster.containers.get(sAttachErr.sandboxId)?.running).toBe(true);
+
+    // 3. Partial teardown failure (stop succeeded => running=false, remove failed => removed=false):
+    //    must stay RECLAIMING, and subsequent sweepReclaimingSandboxes MUST force-remove the exited container!
+    stopThenFailRemoveForContainer.add(sAttachErr.sandboxId);
+    const reclaimRemoveErr = await manager.reclaimIdleSandboxes({
+      idleTimeoutMs: 15 * 60 * 1000,
+      now: futureNow,
+    });
+    expect(reclaimRemoveErr).toEqual([]);
+    expect(await manager.getActiveSandbox(sAttachErr.sessionId)).toBeNull();
+    expect((await sandboxRepo.findById(sAttachErr.sandboxId))?.status).toBe('RECLAIMING');
+    expect(cluster.containers.get(sAttachErr.sandboxId)?.running).toBe(false);
+    expect(cluster.containers.get(sAttachErr.sandboxId)?.removed).toBe(false);
+
+    // Retry via sweepReclaimingSandboxes once Docker recovers -> exited container is actually removed & marked DESTROYED
+    stopThenFailRemoveForContainer.delete(sAttachErr.sandboxId);
+    const swept = await manager.sweepReclaimingSandboxes({ now: futureNow + 1000 });
+    expect(swept).toEqual([
+      { sessionId: sAttachErr.sessionId, sandboxId: sAttachErr.sandboxId },
+    ]);
+    expect(cluster.containers.get(sAttachErr.sandboxId)?.removed).toBe(true);
+    expect((await sandboxRepo.findById(sAttachErr.sandboxId))?.status).toBe('DESTROYED');
+
+    // 3b. Exited/OOM container (`running=false, removed=false`) reclaimed via mode:'dead' is ALSO force-removed
+    const sExited = await manager.createSession({ files: { 'oom.txt': 'x' } });
+    cluster.containers.get(sExited.sandboxId)!.running = false;
+    const deadReclaimed = await manager.reclaimIdleSandboxes({
+      idleTimeoutMs: 15 * 60 * 1000,
+      now: futureNow,
+    });
+    expect(deadReclaimed).toEqual([{ sessionId: sExited.sessionId, sandboxId: sExited.sandboxId }]);
+    expect(cluster.containers.get(sExited.sandboxId)?.removed).toBe(true);
+    expect((await sandboxRepo.findById(sExited.sandboxId))?.status).toBe('DESTROYED');
+
+    // 4. Remote attach detects concurrent active container swap and re-attaches to the newer container
+    const sSwap = await manager.createSession({ files: { 'ver.txt': 'old' } });
+    const replacementHandle = baseFactory({
+      sessionId: sSwap.sessionId,
+      onTerminalChunk: () => {},
+    });
+    const replacementId = await replacementHandle.start({ 'ver.txt': 'new' });
+    swapOnFirstAttachSessionId = sSwap.sessionId;
+    swapCallback = async () => {
+      await (manager as any).taskCoordinator.activateSandbox({
+        sessionId: sSwap.sessionId,
+        sandboxId: replacementId,
+        expectedActiveSandboxId: sSwap.sandboxId,
+      });
+    };
+
+    const filesFromNew = await manager.getSessionFiles(sSwap.sessionId);
+    expect(filesFromNew.files.find((f) => f.path === 'ver.txt')?.content).toBe('new');
+
+    // 4b. Repeated concurrent swaps exhausting attach retries must throw SessionStateError
+    //     WITHOUT cold-starting or displacing the latest live ACTIVE container.
+    const sDoubleSwap = await manager.createSession({ files: { 'v.txt': '0' } });
+    const swapHandle1 = baseFactory({ sessionId: sDoubleSwap.sessionId, onTerminalChunk: () => {} });
+    const swapId1 = await swapHandle1.start({ 'v.txt': '1' });
+    const swapHandle2 = baseFactory({ sessionId: sDoubleSwap.sessionId, onTerminalChunk: () => {} });
+    const swapId2 = await swapHandle2.start({ 'v.txt': '2' });
+    let swapStep = 0;
+    swapOnFirstAttachSessionId = sDoubleSwap.sessionId;
+    swapCallback = async () => {
+      swapStep += 1;
+      if (swapStep === 1) {
+        await (manager as any).taskCoordinator.activateSandbox({
+          sessionId: sDoubleSwap.sessionId,
+          sandboxId: swapId1,
+          expectedActiveSandboxId: sDoubleSwap.sandboxId,
+        });
+        swapCallback = async () => {
+          swapStep += 1;
+          await (manager as any).taskCoordinator.activateSandbox({
+            sessionId: sDoubleSwap.sessionId,
+            sandboxId: swapId2,
+            expectedActiveSandboxId: swapId1,
+          });
+        };
+      }
+    };
+
+    const containerCountBefore = cluster.containers.size;
+    await expect(manager.getSessionFiles(sDoubleSwap.sessionId)).rejects.toThrow(SessionStateError);
+    expect(cluster.containers.size).toBe(containerCountBefore);
+    expect((await manager.getActiveSandbox(sDoubleSwap.sessionId))?.id).toBe(swapId2);
+    expect(cluster.containers.get(swapId2)?.running).toBe(true);
+    await manager.destroySession(sDoubleSwap.sessionId);
+
+    // 5. destroySession tears down BOTH prior RECLAIMING (sSwap.sandboxId) and ACTIVE (replacementId)
+    const destroyed = await manager.destroySession(sSwap.sessionId);
+    expect(destroyed?.reclaimingSandboxes.map((s) => s.id)).toEqual([
+      sSwap.sandboxId,
+      replacementId,
+    ]);
+    expect(cluster.containers.get(sSwap.sandboxId)?.removed).toBe(true);
+    expect(cluster.containers.get(replacementId)?.removed).toBe(true);
+    expect(await sandboxRepo.listReclaiming()).toEqual([]);
+
+    // 6. Default shutdown() in multi-replica mode preserves still-ACTIVE containers (while removing RECLAIMING ones)
+    const sKeepActive = await manager.createSession({ files: { 'live.txt': 'still-running' } });
+    const sAlreadyReclaiming = await manager.createSession({ files: { 'old.txt': 'cleanup' } });
+    await sandboxRepo.markReclaiming(sAlreadyReclaiming.sandboxId);
+
+    await manager.shutdown(); // default: destroySandboxes = false
+    expect(cluster.containers.get(sKeepActive.sandboxId)?.running).toBe(true);
+    expect(cluster.containers.get(sKeepActive.sandboxId)?.removed).toBe(false);
+    expect((await sandboxRepo.findById(sKeepActive.sandboxId))?.status).toBe('ACTIVE');
+    expect(cluster.containers.get(sAlreadyReclaiming.sandboxId)?.removed).toBe(true);
+    expect((await sandboxRepo.findById(sAlreadyReclaiming.sandboxId))?.status).toBe('DESTROYED');
   });
 });

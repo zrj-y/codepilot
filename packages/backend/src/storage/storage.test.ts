@@ -316,7 +316,7 @@ describe('PostgreSQL Drizzle Storage (PGlite)', () => {
     expect(failingPool.end).not.toHaveBeenCalled();
   });
 
-  it('enforces pure session resource lifecycle, activeTaskId CAS, sandbox CAS, and terminal DESTROYED lock', async () => {
+  it('enforces pure session resource lifecycle, activeTaskId CAS, and terminal DESTROYED lock', async () => {
     const { sessions } = await createTestDatabase();
 
     const s1 = await sessions.insert({
@@ -326,41 +326,25 @@ describe('PostgreSQL Drizzle Storage (PGlite)', () => {
       updatedAt: 1000,
     });
     expect(s1.status).toBe('CREATING');
-    expect(s1.sandboxId).toBeNull();
     expect(s1.activeTaskId).toBeNull();
     expect(typeof s1.createdAt).toBe('number');
 
     // Cannot claim active task while still CREATING
     expect(await sessions.claimActiveTask('sess_1', 'task_early', 1100)).toBeNull();
 
-    // CREATING -> READY binds sandboxId
-    const ready = await sessions.markReady('sess_1', 'ctr_1', 1200);
+    // CREATING -> READY transitions once
+    const ready = await sessions.markReady('sess_1', 1200);
     expect(ready?.status).toBe('READY');
-    expect(ready?.sandboxId).toBe('ctr_1');
     expect(ready?.repoUrl).toBe('https://github.com/acme/demo');
 
     // markReady cannot run twice
-    expect(await sessions.markReady('sess_1', 'ctr_dup', 1250)).toBeNull();
+    expect(await sessions.markReady('sess_1', 1250)).toBeNull();
 
     // activeTaskId CAS: claim once, reject concurrent claim, release only with matching taskId
     expect((await sessions.claimActiveTask('sess_1', 'task_1', 1300))?.activeTaskId).toBe('task_1');
     expect(await sessions.claimActiveTask('sess_1', 'task_2', 1310)).toBeNull();
     expect(await sessions.releaseActiveTask('sess_1', 'task_wrong', 1320)).toBeNull();
     expect((await sessions.releaseActiveTask('sess_1', 'task_1', 1330))?.activeTaskId).toBeNull();
-
-    // Sandbox detach & rebind with strict CAS against expectedSandboxId
-    expect(await sessions.detachSandbox('sess_1', 'ctr_wrong', 1850)).toBeNull();
-    const detached = await sessions.detachSandbox('sess_1', 'ctr_1', 1900);
-    expect(detached?.sandboxId).toBeNull();
-
-    expect(await sessions.rebindSandbox('sess_1', 'ctr_conflict', 'ctr_1', 1920)).toBeNull();
-    const rebound = await sessions.rebindSandbox('sess_1', 'ctr_2', null, 1950);
-    expect(rebound?.sandboxId).toBe('ctr_2');
-    expect(await sessions.rebindSandbox('sess_1', 'ctr_loser', null, 1960)).toBeNull();
-    expect((await sessions.findById('sess_1'))?.sandboxId).toBe('ctr_2');
-    expect((await sessions.rebindSandbox('sess_1', 'ctr_2b', 'ctr_2', 1970))?.sandboxId).toBe(
-      'ctr_2b'
-    );
 
     await sessions.touchUpdatedAt('sess_1', 2500);
     expect((await sessions.findById('sess_1'))?.updatedAt).toBe(2500);
@@ -373,23 +357,19 @@ describe('PostgreSQL Drizzle Storage (PGlite)', () => {
     });
     expect((await sessions.listRecent()).map((s) => s.id)).toEqual(['sess_1', 'sess_2']);
 
-    // Terminal DESTROYED clears sandboxId and activeTaskId and blocks all subsequent mutations
+    // Terminal DESTROYED clears activeTaskId and blocks all subsequent mutations
     await sessions.claimActiveTask('sess_1', 'task_before_destroy', 2900);
     const destroyed = await sessions.markDestroyed('sess_1', 3000);
     expect(destroyed?.status).toBe('DESTROYED');
-    expect(destroyed?.sandboxId).toBeNull();
     expect(destroyed?.activeTaskId).toBeNull();
 
     expect(await sessions.claimActiveTask('sess_1', 'task_after', 3100)).toBeNull();
     expect(await sessions.releaseActiveTask('sess_1', 'task_before_destroy', 3100)).toBeNull();
-    expect(await sessions.rebindSandbox('sess_1', 'ctr_3', null, 3100)).toBeNull();
-    expect(await sessions.detachSandbox('sess_1', 'ctr_2b', 3100)).toBeNull();
     expect(await sessions.markDestroyed('sess_1', 3100)).toBeNull();
     await sessions.touchUpdatedAt('sess_1', 9999);
 
     const finalState = await sessions.findById('sess_1');
     expect(finalState?.status).toBe('DESTROYED');
-    expect(finalState?.sandboxId).toBeNull();
     expect(finalState?.activeTaskId).toBeNull();
     expect(finalState?.updatedAt).toBe(3000);
   });
@@ -397,7 +377,7 @@ describe('PostgreSQL Drizzle Storage (PGlite)', () => {
   it('enforces single active task per session and generic Task -> TaskNode waiting/resume/cancel guards', async () => {
     const { sessions, tasks, taskNodes } = await createTestDatabase();
     await sessions.insert({ id: 'sess_wf', createdAt: 1000, updatedAt: 1000 });
-    await sessions.markReady('sess_wf', 'ctr_wf', 1050);
+    await sessions.markReady('sess_wf', 1050);
 
     // 1. Task 1 with APPROVAL node
     const t1 = await tasks.insert({ id: 'task_1', sessionId: 'sess_wf', createdAt: 1100 });
@@ -742,7 +722,7 @@ describe('PostgreSQL Drizzle Storage (PGlite)', () => {
     const { db, sessions, tasks, taskNodes, messages, contextEntries, snapshots } =
       await createTestDatabase();
     await sessions.insert({ id: 'sess_tx', createdAt: 1000, updatedAt: 1000 });
-    await sessions.markReady('sess_tx', 'ctr_tx', 1000);
+    await sessions.markReady('sess_tx', 1000);
     await sessions.claimActiveTask('sess_tx', 'task_tx', 1000);
     await tasks.insert({ id: 'task_tx', sessionId: 'sess_tx', createdAt: 1000 });
 
@@ -881,11 +861,11 @@ describe('PostgreSQL Drizzle Storage (PGlite)', () => {
 
     const baseTs = 1_700_000_000_000;
     await sessions.insert({ id: 'sess_sb_idle', createdAt: baseTs, updatedAt: baseTs });
-    await sessions.markReady('sess_sb_idle', 'ctr_idle', baseTs);
+    await sessions.markReady('sess_sb_idle', baseTs);
     await sessions.insert({ id: 'sess_sb_run', createdAt: baseTs, updatedAt: baseTs });
-    await sessions.markReady('sess_sb_run', 'ctr_run', baseTs);
+    await sessions.markReady('sess_sb_run', baseTs);
     await sessions.insert({ id: 'sess_sb_wait', createdAt: baseTs, updatedAt: baseTs });
-    await sessions.markReady('sess_sb_wait', 'ctr_wait', baseTs);
+    await sessions.markReady('sess_sb_wait', baseTs);
     await sessions.insert({ id: 'sess_sb_creating', createdAt: baseTs, updatedAt: baseTs });
 
     const sbIdle = await sandboxes.insertActive({

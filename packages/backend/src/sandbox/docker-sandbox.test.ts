@@ -484,4 +484,95 @@ describe('HardenedDockerSandbox', () => {
     liveAc.abort();
     await expect(pendingExec).rejects.toThrow(/aborted/i);
   });
+
+  it('removeById force-removes both running and exited managed containers, ignores 404, refuses foreign labels, and propagates Docker errors', async () => {
+    const runningStop = vi.fn().mockResolvedValue(undefined);
+    const runningRemove = vi.fn().mockResolvedValue(undefined);
+    const exitedStop = vi.fn().mockResolvedValue(undefined);
+    const exitedRemove = vi.fn().mockResolvedValue(undefined);
+    const foreignRemove = vi.fn().mockResolvedValue(undefined);
+    const errRemove = vi.fn().mockRejectedValue(new Error('overlay2 device busy'));
+
+    const mockDocker = {
+      getContainer: (id: string) => {
+        if (id === 'ctr_running') {
+          return {
+            inspect: vi.fn().mockResolvedValue({
+              State: { Running: true },
+              Config: {
+                Labels: { 'codepilot.managed': 'true', 'codepilot.session_id': 'sess_rm' },
+              },
+            }),
+            stop: runningStop,
+            remove: runningRemove,
+          };
+        }
+        if (id === 'ctr_exited') {
+          return {
+            inspect: vi.fn().mockResolvedValue({
+              State: { Running: false },
+              Config: {
+                Labels: { 'codepilot.managed': 'true', 'codepilot.session_id': 'sess_rm' },
+              },
+            }),
+            stop: exitedStop,
+            remove: exitedRemove,
+          };
+        }
+        if (id === 'ctr_missing') {
+          return {
+            inspect: vi.fn().mockRejectedValue({ statusCode: 404, message: 'no such container' }),
+          };
+        }
+        if (id === 'ctr_foreign') {
+          return {
+            inspect: vi.fn().mockResolvedValue({
+              State: { Running: false },
+              Config: {
+                Labels: { 'codepilot.managed': 'true', 'codepilot.session_id': 'other_sess' },
+              },
+            }),
+            remove: foreignRemove,
+          };
+        }
+        if (id === 'ctr_busy') {
+          return {
+            inspect: vi.fn().mockResolvedValue({
+              State: { Running: false },
+              Config: {
+                Labels: { 'codepilot.managed': 'true', 'codepilot.session_id': 'sess_rm' },
+              },
+            }),
+            remove: errRemove,
+          };
+        }
+        throw new Error(`unexpected id ${id}`);
+      },
+    } as unknown as Docker;
+
+    const sandbox = new HardenedDockerSandbox({
+      sessionId: 'sess_rm',
+      runtime: 'runc',
+      docker: mockDocker,
+    });
+
+    await sandbox.removeById('ctr_running');
+    expect(runningStop).toHaveBeenCalledTimes(1);
+    expect(runningRemove).toHaveBeenCalledWith({ force: true });
+
+    // Exited container skips stop() but STILL calls remove({ force: true })
+    await sandbox.removeById('ctr_exited');
+    expect(exitedStop).not.toHaveBeenCalled();
+    expect(exitedRemove).toHaveBeenCalledWith({ force: true });
+
+    // 404 already-removed container succeeds cleanly
+    await expect(sandbox.removeById('ctr_missing')).resolves.toBeUndefined();
+
+    // Foreign container is never removed and throws
+    await expect(sandbox.removeById('ctr_foreign')).rejects.toThrow(/labels do not match/);
+    expect(foreignRemove).not.toHaveBeenCalled();
+
+    // Transient Docker remove error propagates so RECLAIMING retries later
+    await expect(sandbox.removeById('ctr_busy')).rejects.toThrow(/overlay2 device busy/);
+  });
 });

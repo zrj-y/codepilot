@@ -703,4 +703,59 @@ export class HardenedDockerSandbox {
       }
     }
   }
+
+  /**
+   * Stops (if still running) and force-removes a managed container by ID, including
+   * already-exited containers (`Running === false`). Returns cleanly when Docker reports 404,
+   * and throws on label mismatch or transient Docker errors so `RECLAIMING` retries safely.
+   */
+  public async removeById(containerId: string): Promise<void> {
+    const normalizedId = containerId.trim();
+    if (!normalizedId) {
+      return;
+    }
+
+    const container = this.docker.getContainer(normalizedId);
+    let info: Docker.ContainerInspectInfo;
+    try {
+      info = await container.inspect();
+    } catch (err) {
+      if (isDockerNotFoundError(err)) {
+        return;
+      }
+      throw err;
+    }
+
+    const labels = info?.Config?.Labels;
+    if (
+      labels?.['codepilot.managed'] !== 'true' ||
+      labels?.['codepilot.session_id'] !== this.sessionId
+    ) {
+      throw new Error(
+        `Refusing to remove container ${normalizedId}: labels do not match managed session ${this.sessionId}.`
+      );
+    }
+
+    if (info?.State?.Running === true) {
+      try {
+        await container.stop({ t: 2 });
+      } catch {
+        // Proceed to force-remove even if container exited mid-stop
+      }
+    }
+
+    try {
+      await container.remove({ force: true });
+    } catch (err) {
+      if (!isDockerNotFoundError(err)) {
+        throw err;
+      }
+    }
+
+    if (this.containerId === normalizedId) {
+      this.container = null;
+      this.containerId = null;
+      this.destroyed = true;
+    }
+  }
 }

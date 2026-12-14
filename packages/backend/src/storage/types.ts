@@ -21,7 +21,6 @@ export type SessionStatus = 'CREATING' | 'READY' | 'DESTROYED';
 
 export interface SessionRecord {
   id: string;
-  sandboxId: string | null;
   status: SessionStatus;
   activeTaskId: string | null;
   repoUrl: string | null;

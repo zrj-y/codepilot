@@ -106,8 +106,8 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
     }
   });
 
-  it('manages session lifecycle, sandbox CAS, and workspace snapshot size limit guard', async () => {
-    const { coordinator, snapshots } = await createTestHarness({ maxSnapshotBytes: 16 });
+  it('manages session lifecycle, sandbox activation CAS, and workspace snapshot size limit guard', async () => {
+    const { coordinator, snapshots, sandboxes } = await createTestHarness({ maxSnapshotBytes: 16 });
 
     const created = await coordinator.createSession({
       id: 'sess_life',
@@ -116,16 +116,34 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
     });
     expect(created.status).toBe('CREATING');
 
-    const ready = await coordinator.markSessionReady('sess_life', 'ctr_1', 1100);
-    expect(ready?.status).toBe('READY');
-    expect(ready?.sandboxId).toBe('ctr_1');
+    const activated = await coordinator.activateSandbox({
+      sessionId: 'sess_life',
+      sandboxId: 'ctr_1',
+      now: 1100,
+    });
+    expect(activated.status).toBe('activated');
+    if (activated.status === 'activated') {
+      expect(activated.session.status).toBe('READY');
+      expect(activated.sandbox.id).toBe('ctr_1');
+    }
 
-    // CAS mismatch rejected; matching expectedSandboxId succeeds
-    expect(await coordinator.detachSandbox('sess_life', 'ctr_wrong', 1200)).toBeNull();
-    expect((await coordinator.detachSandbox('sess_life', 'ctr_1', 1200))?.sandboxId).toBeNull();
-    expect((await coordinator.rebindSandbox('sess_life', 'ctr_2', null, 1300))?.sandboxId).toBe(
-      'ctr_2'
-    );
+    // CAS mismatch rejected; matching expectedActiveSandboxId succeeds
+    const mismatch = await coordinator.activateSandbox({
+      sessionId: 'sess_life',
+      sandboxId: 'ctr_2',
+      expectedActiveSandboxId: 'ctr_wrong',
+      now: 1200,
+    });
+    expect(mismatch.status).toBe('conflict');
+
+    const swapped = await coordinator.activateSandbox({
+      sessionId: 'sess_life',
+      sandboxId: 'ctr_2',
+      expectedActiveSandboxId: 'ctr_1',
+      now: 1300,
+    });
+    expect(swapped.status).toBe('activated');
+    expect((await sandboxes.findActiveBySession('sess_life'))?.id).toBe('ctr_2');
 
     const saved = await coordinator.saveWorkspaceSnapshot('sess_life', Buffer.from('0123456789'), {
       now: 1400,
@@ -164,7 +182,7 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
     });
     expect(notReady.status).toBe('session_not_ready');
 
-    await coordinator.markSessionReady('sess_turn', 'ctr_1', 1100);
+    await coordinator.activateSandbox({ sessionId: 'sess_turn', sandboxId: 'ctr_1', now: 1100 });
 
     // Pre-insert a message ID collision on another session to verify full rollback of activeTaskId claim
     await coordinator.createSession({ id: 'sess_other', now: 1000 });
@@ -236,7 +254,7 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
     const { coordinator, sessions, tasks, messages, contextEntries, snapshots } =
       await createTestHarness();
     await coordinator.createSession({ id: 'sess_done', now: 1000 });
-    await coordinator.markSessionReady('sess_done', 'ctr_1', 1100);
+    await coordinator.activateSandbox({ sessionId: 'sess_done', sandboxId: 'ctr_1', now: 1100 });
 
     const piSm = PiSessionManager.inMemory('/workspace', { id: 'sess_done' });
     const uId = piSm.appendMessage({ role: 'user', content: 'hi', timestamp: 1200 });
@@ -324,7 +342,7 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
   it('transitions to WAITING on approval pause, refuses commitTurnFailed override, and handles genuine failures', async () => {
     const { coordinator, sessions, tasks, taskNodes } = await createTestHarness();
     await coordinator.createSession({ id: 'sess_wait', now: 1000 });
-    await coordinator.markSessionReady('sess_wait', 'ctr_1', 1100);
+    await coordinator.activateSandbox({ sessionId: 'sess_wait', sandboxId: 'ctr_1', now: 1100 });
 
     await coordinator.startUserTurn({
       sessionId: 'sess_wait',
@@ -388,7 +406,7 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
 
     // Separate session tests genuine RUNNING -> FAILED release
     await coordinator.createSession({ id: 'sess_fail', now: 1000 });
-    await coordinator.markSessionReady('sess_fail', 'ctr_2', 1100);
+    await coordinator.activateSandbox({ sessionId: 'sess_fail', sandboxId: 'ctr_2', now: 1100 });
     await coordinator.startUserTurn({
       sessionId: 'sess_fail',
       taskId: 'task_f',
@@ -415,7 +433,7 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
     const { coordinator, contextManager, sessions, tasks, messages, snapshots } =
       await createTestHarness();
     await coordinator.createSession({ id: 'sess_apr', now: 1000 });
-    await coordinator.markSessionReady('sess_apr', 'ctr_1', 1100);
+    await coordinator.activateSandbox({ sessionId: 'sess_apr', sandboxId: 'ctr_1', now: 1100 });
 
     // Seed Pi context with user + assistant(toolCall) + WAITING_APPROVAL placeholder toolResult
     const piSm = PiSessionManager.inMemory('/workspace', { id: 'sess_apr' });
@@ -560,7 +578,7 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
 
     // Cancel mode on a waiting node cancels the task and releases activeTaskId
     await coordinator.createSession({ id: 'sess_cb', now: 1000 });
-    await coordinator.markSessionReady('sess_cb', 'ctr_cb', 1100);
+    await coordinator.activateSandbox({ sessionId: 'sess_cb', sandboxId: 'ctr_cb', now: 1100 });
     await coordinator.startUserTurn({
       sessionId: 'sess_cb',
       taskId: 'task_cb',
@@ -602,7 +620,7 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
   it('destroys a session atomically by cancelling active tasks/nodes and deleting snapshots idempotently', async () => {
     const { coordinator, sessions, tasks, taskNodes, snapshots } = await createTestHarness();
     await coordinator.createSession({ id: 'sess_del', now: 1000 });
-    await coordinator.markSessionReady('sess_del', 'ctr_del', 1100);
+    await coordinator.activateSandbox({ sessionId: 'sess_del', sandboxId: 'ctr_del', now: 1100 });
     await coordinator.startUserTurn({
       sessionId: 'sess_del',
       taskId: 'task_del',
@@ -635,8 +653,8 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
     const destroyed = await coordinator.destroySession('sess_del', 'User closed session', 1400);
     expect(destroyed).not.toBeNull();
     expect(destroyed!.session.status).toBe('DESTROYED');
-    expect(destroyed!.session.sandboxId).toBeNull();
     expect(destroyed!.session.activeTaskId).toBeNull();
+    expect(destroyed!.reclaimingSandboxes.map((s) => s.id)).toEqual(['ctr_del']);
     expect(destroyed!.cancelledTask?.status).toBe('CANCELLED');
     expect(destroyed!.cancelledNodes.map((n) => n.id)).toEqual(['appr_del']);
 
@@ -681,7 +699,7 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
     ).toEqual({ status: 'not_found' });
 
     await coordinator.createSession({ id: 'sess_guard', now: 1000 });
-    await coordinator.markSessionReady('sess_guard', 'ctr_g', 1100);
+    await coordinator.activateSandbox({ sessionId: 'sess_guard', sandboxId: 'ctr_g', now: 1100 });
     await coordinator.startUserTurn({
       sessionId: 'sess_guard',
       taskId: 'task_g',
@@ -744,7 +762,7 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
 
     // Destroying a session with an actively RUNNING AGENT_TURN cancels both task and RUNNING node
     await coordinator.createSession({ id: 'sess_run_del', now: 1000 });
-    await coordinator.markSessionReady('sess_run_del', 'ctr_rd', 1100);
+    await coordinator.activateSandbox({ sessionId: 'sess_run_del', sandboxId: 'ctr_rd', now: 1100 });
     await coordinator.startUserTurn({
       sessionId: 'sess_run_del',
       taskId: 'task_rd',
@@ -756,7 +774,7 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
 
     const destroyedRunning = await coordinator.destroySession('sess_run_del', 'Aborted', 1300);
     expect(destroyedRunning?.session.status).toBe('DESTROYED');
-    expect(destroyedRunning?.previousSandboxId).toBe('ctr_rd');
+    expect(destroyedRunning?.reclaimingSandboxes.map((s) => s.id)).toEqual(['ctr_rd']);
     expect(destroyedRunning?.cancelledTask?.status).toBe('CANCELLED');
     expect(destroyedRunning?.cancelledNodes.map((n) => n.id)).toEqual(['turn_rd']);
     expect((await taskNodes.findById('turn_rd'))?.status).toBe('CANCELLED');
@@ -777,7 +795,7 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
   it('enforces (active_task_id, current_node_id) ownership fencing on persistRunningContextDelta and atomically inserts resumeMessage on claimWaitingNode', async () => {
     const { coordinator, contextEntries, messages } = await createTestHarness();
     await coordinator.createSession({ id: 'sess_fence', now: 1000 });
-    await coordinator.markSessionReady('sess_fence', 'ctr_f', 1100);
+    await coordinator.activateSandbox({ sessionId: 'sess_fence', sandboxId: 'ctr_f', now: 1100 });
     await coordinator.startUserTurn({
       sessionId: 'sess_fence',
       taskId: 'task_f1',
@@ -886,7 +904,7 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
 
     // 1. Orphaned RUNNING task -> marked FAILED, RUNNING node FAILED, activeTaskId cleared
     await coordinator.createSession({ id: 'sess_orph', now: 1000 });
-    await coordinator.markSessionReady('sess_orph', 'ctr_o', 1100);
+    await coordinator.activateSandbox({ sessionId: 'sess_orph', sandboxId: 'ctr_o', now: 1100 });
     await coordinator.startUserTurn({
       sessionId: 'sess_orph',
       taskId: 'task_o',
@@ -1016,11 +1034,20 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
     expect(destroyedOld?.status).toBe('DESTROYED');
     expect(await sandboxes.listReclaiming()).toEqual([]);
 
-    // 4. touchSandboxActivity bumps sandboxes.lastActiveAt without touching sessions.updatedAt
+    // 4. touchSandboxActivity & verifyAndTouchActiveSandbox bump sandboxes.lastActiveAt without touching sessions.updatedAt
     const sessionBeforeTouch = (await sessions.findById('sess_sb'))!;
-    await coordinator.touchSandboxActivity('ctr_2', 1_500);
-    expect((await sandboxes.findById('ctr_2'))?.lastActiveAt).toBe(1_500);
+    await coordinator.touchSandboxActivity('ctr_2', 1_450);
+    expect((await sandboxes.findById('ctr_2'))?.lastActiveAt).toBe(1_450);
+    const verifiedActive = await coordinator.verifyAndTouchActiveSandbox('sess_sb', 'ctr_2', 1_500);
+    expect(verifiedActive.status).toBe('active');
+    if (verifiedActive.status === 'active') {
+      expect(verifiedActive.sandbox.lastActiveAt).toBe(1_500);
+    }
     expect((await sessions.findById('sess_sb'))?.updatedAt).toBe(sessionBeforeTouch.updatedAt);
+    expect(await coordinator.verifyAndTouchActiveSandbox('sess_sb', 'ctr_1', 1_550)).toEqual({
+      status: 'changed',
+      activeSandbox: expect.objectContaining({ id: 'ctr_2' }),
+    });
 
     // 5. beginReclaimIdleSandbox enforces live snapshot requirement & skips when still recently active
     await expect(
@@ -1157,7 +1184,6 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
 
     // 8. destroySession hands off ALL non-DESTROYED sandboxes (both prior RECLAIMING and newly transitioned ACTIVE)
     const destroyedSession = await coordinator.destroySession('sess_sb', 'user closed', 12_000);
-    expect(destroyedSession?.previousSandboxId).toBe('ctr_4');
     expect(destroyedSession?.reclaimingSandboxes.map((s) => s.id)).toEqual([
       'ctr_2',
       'ctr_3',
@@ -1173,19 +1199,5 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
     await coordinator.markSandboxDestroyed('ctr_3', 12_150);
     await coordinator.markSandboxDestroyed('ctr_4', 12_200);
     expect(await sandboxes.listReclaiming()).toEqual([]);
-
-    // 9. Transitional consistency guard rejects activateSandbox if legacy sessions.sandbox_id drifted from sandboxes ACTIVE row
-    await coordinator.createSession({ id: 'sess_drift', now: 13_000 });
-    await coordinator.markSessionReady('sess_drift', 'ctr_legacy_only', 13_100);
-    await expect(
-      coordinator.activateSandbox({
-        sessionId: 'sess_drift',
-        sandboxId: 'ctr_new',
-        expectedActiveSandboxId: null,
-        now: 13_200,
-      })
-    ).rejects.toThrow(TaskStateTransitionError);
-    expect((await sessions.findById('sess_drift'))?.sandboxId).toBe('ctr_legacy_only');
-    expect(await sandboxes.findActiveBySession('sess_drift')).toBeNull();
   });
 });
