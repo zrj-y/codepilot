@@ -952,6 +952,8 @@ describe('PostgreSQL Drizzle Storage (PGlite)', () => {
     });
     expect((await sandboxes.findActiveBySession('sess_sb_idle'))?.id).toBe(replacement.id);
     expect((await sandboxes.listReclaiming()).map((s) => s.id)).toEqual(['ctr_idle']);
+    // 4 ACTIVE sandboxes: ctr_run, ctr_wait, ctr_creating, ctr_idle_v2
+    expect(await sandboxes.countActive()).toBe(4);
 
     // RECLAIMING -> DESTROYED is strict & idempotent
     const destroyed = await sandboxes.markDestroyed('ctr_idle', baseTs + 12_000);
@@ -959,6 +961,7 @@ describe('PostgreSQL Drizzle Storage (PGlite)', () => {
     expect(destroyed?.destroyedAt).toBe(baseTs + 12_000);
     expect(await sandboxes.markDestroyed('ctr_idle', baseTs + 13_000)).toBeNull();
     expect(await sandboxes.listReclaiming()).toEqual([]);
+    expect(await sandboxes.countActive()).toBe(4);
   });
 });
 

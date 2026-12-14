@@ -1,11 +1,5 @@
 import { SessionStateError } from '../session-errors.js';
-import type {
-  SandboxRecord,
-  SandboxRepository,
-  SessionLockManager,
-  SessionRepository,
-  SnapshotRepository,
-} from '../storage/index.js';
+import type { SandboxRecord, SessionLockManager } from '../storage/index.js';
 import {
   TaskStateTransitionError,
   type BeginReclaimIdleSandboxInput,
@@ -24,16 +18,12 @@ export type SandboxFactory = (options: {
 }) => HardenedDockerSandbox;
 
 export interface SandboxManagerOptions {
-  sessions: SessionRepository;
-  sandboxes: SandboxRepository;
-  snapshots: SnapshotRepository;
   taskCoordinator: TaskCoordinator;
   lockManager: SessionLockManager;
   sandboxFactory?: SandboxFactory;
   maxSnapshotBytes?: number;
   lockTtlMs?: number;
   onTerminalChunk: (sessionId: string, event: TerminalChunkEvent) => void;
-  onSandboxCountChange?: (delta: number) => void;
 }
 
 export interface ReclaimIdleSandboxesOptions {
@@ -53,38 +43,29 @@ export interface ReclaimedSandboxRecord {
 }
 
 /**
- * Stateless Docker sandbox lifecycle manager backed by the PostgreSQL `sandboxes` table:
- * - Holds NO in-memory shared container handle cache (constructs lightweight ephemeral handles per call)
- * - Uses PG `sandboxes` (`ACTIVE -> RECLAIMING -> DESTROYED`) as the single source of truth
- * - Performs two-phase idle container reclamation & retryable `RECLAIMING` orphan teardown
+ * Stateless Docker sandbox lifecycle manager backed exclusively by `TaskCoordinator`:
+ * - Holds NO in-memory container cache, NO per-process ownership table, and NO drifting delta gauges
+ * - Never touches raw database repositories directly (all state checks/mutations flow through `TaskCoordinator`)
+ * - Exhaustively distinguishes `'attached' | 'stopped' | 'not_found'` so stopped containers' filesystems
+ *   are salvaged before replacement or two-phase `ACTIVE -> RECLAIMING -> DESTROYED` reclamation
  */
 export class SandboxManager {
-  private readonly sessions: SessionRepository;
-  private readonly sandboxes: SandboxRepository;
-  private readonly snapshots: SnapshotRepository;
   private readonly taskCoordinator: TaskCoordinator;
   private readonly lockManager: SessionLockManager;
   private readonly sandboxFactory: SandboxFactory;
   private readonly maxSnapshotBytes: number;
   private readonly lockTtlMs?: number;
   private readonly onTerminalChunk: (sessionId: string, event: TerminalChunkEvent) => void;
-  private readonly onSandboxCountChange?: (delta: number) => void;
 
   private readonly activeOperations = new Set<Promise<unknown>>();
-  /** Tracks only IDs (`sandboxId -> sessionId`) created by this process for metrics and local shutdown teardown. */
-  private readonly locallyCreatedSandboxes = new Map<string, string>();
   private shuttingDown = false;
 
   constructor(options: SandboxManagerOptions) {
-    this.sessions = options.sessions;
-    this.sandboxes = options.sandboxes;
-    this.snapshots = options.snapshots;
     this.taskCoordinator = options.taskCoordinator;
     this.lockManager = options.lockManager;
     this.maxSnapshotBytes = options.maxSnapshotBytes ?? DEFAULT_MAX_SNAPSHOT_BYTES;
     this.lockTtlMs = options.lockTtlMs;
     this.onTerminalChunk = options.onTerminalChunk;
-    this.onSandboxCountChange = options.onSandboxCountChange;
 
     this.sandboxFactory =
       options.sandboxFactory ??
@@ -93,14 +74,6 @@ export class SandboxManager {
           sessionId: sbOpts.sessionId,
           onTerminalChunk: sbOpts.onTerminalChunk,
         }));
-  }
-
-  private safeCountDelta(delta: number): void {
-    try {
-      this.onSandboxCountChange?.(delta);
-    } catch {
-      // Metrics callbacks must never break container lifecycle transitions.
-    }
   }
 
   private trackOperation<T>(promise: Promise<T>): Promise<T> {
@@ -121,28 +94,9 @@ export class SandboxManager {
     });
   }
 
-  private recordLocalCreated(sandboxId: string, sessionId: string): void {
-    if (!this.locallyCreatedSandboxes.has(sandboxId)) {
-      this.locallyCreatedSandboxes.set(sandboxId, sessionId);
-      this.safeCountDelta(1);
-    }
-  }
-
-  private recordLocalDestroyed(sandboxId: string): void {
-    if (this.locallyCreatedSandboxes.delete(sandboxId)) {
-      this.safeCountDelta(-1);
-    }
-  }
-
-  private async destroyUnusedCandidate(
-    sandbox: HardenedDockerSandbox,
-    sandboxId: string | null
-  ): Promise<void> {
+  private async destroyUnusedCandidate(sandbox: HardenedDockerSandbox): Promise<void> {
     if (!sandbox.isDestroyed) {
       await sandbox.destroy().catch(() => {});
-    }
-    if (sandboxId) {
-      this.recordLocalDestroyed(sandboxId);
     }
   }
 
@@ -165,10 +119,9 @@ export class SandboxManager {
 
     const op = (async () => {
       const sandbox = this.createHandle(sessionId);
-      let sandboxId: string | null = null;
+      let activatedCommitted = false;
       try {
-        sandboxId = await sandbox.start(initialFiles);
-        this.recordLocalCreated(sandboxId, sessionId);
+        const sandboxId = await sandbox.start(initialFiles);
 
         if (this.shuttingDown) {
           throw new SessionStateError('SessionManager is shutting down.');
@@ -185,12 +138,15 @@ export class SandboxManager {
           );
         }
 
+        activatedCommitted = true;
         return sandboxId;
       } catch (err) {
-        await this.destroyUnusedCandidate(sandbox, sandboxId);
-        await this.taskCoordinator
-          .destroySession(sessionId, 'Session initialization failed')
-          .catch(() => {});
+        if (!activatedCommitted) {
+          await this.destroyUnusedCandidate(sandbox);
+          await this.taskCoordinator
+            .destroySession(sessionId, 'Session initialization failed')
+            .catch(() => {});
+        }
         if (err instanceof TaskStateTransitionError) {
           throw new SessionStateError(err.message);
         }
@@ -206,15 +162,20 @@ export class SandboxManager {
     expectedSandboxId: string
   ): Promise<
     | { status: 'attached'; sandbox: HardenedDockerSandbox }
-    | { status: 'dead' }
+    | { status: 'not_found' }
+    | { status: 'stopped'; sandboxId: string }
     | { status: 'changed'; latestActive: SandboxRecord | null }
   > {
     const sandbox = this.createHandle(sessionId);
-    // Let transient Docker errors propagate instead of folding them into "dead".
-    const attached = await sandbox.attach(expectedSandboxId);
-    if (!attached) {
-      this.recordLocalDestroyed(expectedSandboxId);
-      return { status: 'dead' };
+    // Explicit states: `'attached' | 'not_found' | 'stopped'`; label mismatch & Docker errors throw.
+    const attachResult = await sandbox.attach(expectedSandboxId);
+    switch (attachResult) {
+      case 'not_found':
+        return { status: 'not_found' };
+      case 'stopped':
+        return { status: 'stopped', sandboxId: expectedSandboxId };
+      case 'attached':
+        break;
     }
 
     if (this.shuttingDown) {
@@ -244,11 +205,14 @@ export class SandboxManager {
 
   /**
    * Returns a fresh ephemeral handle bound to the session's `ACTIVE` running container:
-   * 1. Queries PG `sandboxes` for the `ACTIVE` row and attaches to Docker, verifying both
-   *    `session.status === 'READY'` and `latestActive.id === expectedId` after attach.
-   * 2. When no `ACTIVE` container exists (or Docker confirms it is missing/stopped) and
-   *    `allowColdStart` is true, starts a fresh container, restores the PG `BYTEA` workspace
-   *    snapshot, and atomically activates it via `TaskCoordinator.activateSandbox`.
+   * 1. Queries `TaskCoordinator` for the `ACTIVE` row, attaches to Docker, and atomically
+   *    verifies + renews `last_active_at` under the `sessions` root row lock.
+   * 2. When Docker confirms `'stopped'`, salvages `/workspace` directly from the exited
+   *    container's filesystem before replacing it (Fail-Closed on any export failure including
+   *    `SandboxSnapshotTooLargeError`, so unsaved files on disk are never silently deleted).
+   * 3. When no `ACTIVE` container exists or Docker confirms `'not_found'` / `'stopped'` and
+   *    `allowColdStart` is true, starts a fresh container, restores the workspace snapshot,
+   *    and atomically activates it via `TaskCoordinator.activateSandbox`.
    */
   public async ensureForSession(
     sessionId: string,
@@ -262,36 +226,43 @@ export class SandboxManager {
 
     return this.trackOperation(
       (async () => {
-        const session = await this.sessions.findById(sessionId);
-        if (!session || session.status !== 'READY') {
+        const readyState = await this.taskCoordinator.getReadySessionActiveSandbox(sessionId);
+        if (readyState.status !== 'ready') {
           throw new SessionStateError(
-            `Session ${sessionId} is not ready (status=${session?.status ?? 'missing'}).`
+            `Session ${sessionId} is not ready (status=${readyState.sessionStatus}).`
           );
         }
 
-        let currentActive = await this.sandboxes.findActiveBySession(sessionId);
+        let currentActive = readyState.activeSandbox;
         let expectedActiveId: string | null = currentActive?.id ?? null;
-        let confirmedDead = false;
+        let deadState: 'not_found' | 'stopped' | null = null;
 
         // Try attaching to the ACTIVE sandbox (allowing one bounded retry if another replica
         // swapped the active container ID right while we were attaching).
         for (let attempt = 0; attempt < 2 && currentActive; attempt += 1) {
           const res = await this.attachAndVerifyActive(sessionId, currentActive.id);
-          if (res.status === 'attached') {
-            return res.sandbox;
+          switch (res.status) {
+            case 'attached':
+              return res.sandbox;
+            case 'not_found':
+              expectedActiveId = currentActive.id;
+              deadState = 'not_found';
+              break;
+            case 'stopped':
+              expectedActiveId = currentActive.id;
+              deadState = 'stopped';
+              break;
+            case 'changed':
+              currentActive = res.latestActive;
+              expectedActiveId = currentActive?.id ?? null;
+              continue;
           }
-          if (res.status === 'dead') {
-            expectedActiveId = currentActive.id;
-            confirmedDead = true;
-            break;
-          }
-          currentActive = res.latestActive;
-          expectedActiveId = currentActive?.id ?? null;
+          break;
         }
 
-        // Never cold-start and replace an active container unless Docker confirmed it dead
-        // or PG confirmed no ACTIVE sandbox exists.
-        if (currentActive !== null && !confirmedDead) {
+        // Never cold-start and replace an active container unless Docker confirmed it
+        // `'not_found'` / `'stopped'` or PG confirmed no ACTIVE sandbox exists.
+        if (currentActive !== null && deadState === null) {
           throw new SessionStateError(
             `Sandbox for session ${sessionId} changed concurrently before attach could complete.`
           );
@@ -303,26 +274,40 @@ export class SandboxManager {
           );
         }
 
+        // If the previous container is still on disk (`'stopped'`), salvage `/workspace` via
+        // `getArchive` BEFORE replacing & removing it. Any export failure (including
+        // `SandboxSnapshotTooLargeError`) fails closed so disk state is never silently deleted.
+        let salvagedSnapshot: Buffer | null = null;
+        if (deadState === 'stopped' && expectedActiveId) {
+          const salvageHandle = this.createHandle(sessionId);
+          salvagedSnapshot = await salvageHandle.exportWorkspaceSnapshotById(
+            expectedActiveId,
+            this.maxSnapshotBytes
+          );
+        }
+
         const candidate = this.createHandle(sessionId);
-        let newSandboxId: string | null = null;
         let activatedCandidate = false;
         try {
-          newSandboxId = await candidate.start();
-          this.recordLocalCreated(newSandboxId, sessionId);
+          const newSandboxId = await candidate.start();
 
           if (this.shuttingDown) {
             throw new SessionStateError('SessionManager is shutting down.');
           }
 
-          const snapshot = await this.snapshots.findBySessionId(sessionId);
-          if (snapshot) {
-            await candidate.restoreWorkspaceSnapshot(snapshot.archiveBytes);
+          const restoreBytes =
+            salvagedSnapshot ??
+            (await this.taskCoordinator.findWorkspaceSnapshot(sessionId))?.archiveBytes ??
+            null;
+          if (restoreBytes) {
+            await candidate.restoreWorkspaceSnapshot(restoreBytes);
           }
 
           let activation = await this.taskCoordinator.activateSandbox({
             sessionId,
             sandboxId: newSandboxId,
             expectedActiveSandboxId: expectedActiveId,
+            initialSnapshot: salvagedSnapshot ?? undefined,
           });
 
           // If idle reclamation transitioned the dead `expectedActiveId -> RECLAIMING`
@@ -336,21 +321,21 @@ export class SandboxManager {
               sessionId,
               sandboxId: newSandboxId,
               expectedActiveSandboxId: null,
+              initialSnapshot: salvagedSnapshot ?? undefined,
             });
           }
 
           if (activation.status === 'activated') {
             activatedCandidate = true;
             if (activation.replacedSandbox) {
-              // Best-effort immediate cleanup of the replaced dead container's RECLAIMING row
+              // Best-effort immediate removal of the replaced container's RECLAIMING row
               await this.teardownReclaimingSandbox(sessionId, activation.replacedSandbox.id);
             }
             return candidate;
           }
 
           // Another replica concurrently activated `activation.activeSandbox`: discard our candidate
-          await this.destroyUnusedCandidate(candidate, newSandboxId);
-          newSandboxId = null;
+          await this.destroyUnusedCandidate(candidate);
 
           if (activation.activeSandbox) {
             const fallbackRes = await this.attachAndVerifyActive(
@@ -367,7 +352,7 @@ export class SandboxManager {
           );
         } catch (err) {
           if (!activatedCandidate) {
-            await this.destroyUnusedCandidate(candidate, newSandboxId);
+            await this.destroyUnusedCandidate(candidate);
           }
           if (err instanceof TaskStateTransitionError) {
             throw new SessionStateError(err.message);
@@ -393,9 +378,9 @@ export class SandboxManager {
   }
 
   /**
-   * Attempts to remove a `RECLAIMING` container on Docker and transition its PG row
-   * `RECLAIMING -> DESTROYED`. On any Docker or PG error, logs clearly and leaves the
-   * row in `RECLAIMING` so `sweepReclaimingSandboxes()` retries it cleanly.
+   * Force-removes a `RECLAIMING` container on Docker (including already-exited containers)
+   * and transitions its PG row `RECLAIMING -> DESTROYED`. On any Docker or PG error, logs
+   * clearly and leaves the row in `RECLAIMING` so `sweepReclaimingSandboxes()` retries safely.
    */
   private async teardownReclaimingSandbox(
     sessionId: string,
@@ -405,7 +390,6 @@ export class SandboxManager {
     const handle = this.createHandle(sessionId);
     try {
       await handle.removeById(sandboxId);
-      this.recordLocalDestroyed(sandboxId);
       await this.taskCoordinator.markSandboxDestroyed(sandboxId, now);
       return true;
     } catch (err) {
@@ -438,13 +422,13 @@ export class SandboxManager {
   /**
    * Reclaims idle `ACTIVE` containers across replicas using PostgreSQL `sandboxes` two-phase state:
    * 1. Acquires per-session Redis lock (fail-fast) and checks `lockSignal.aborted` across async steps.
-   * 2. Attaches on Docker WITHOUT swallowing daemon errors (`throws` => skip & retry next sweep):
-   *    - live container (`attach === true`): exports fresh snapshot, transitions `ACTIVE -> RECLAIMING`
-   *      with `mode: 'live'` under PG `sessions FOR UPDATE` (verifying no `RUNNING` task and idle cutoff).
-   *    - dead container (`attach === false`): transitions `ACTIVE -> RECLAIMING` with `mode: 'dead'`
-   *      (preserving any existing snapshot).
-   * 3. Destroys container on Docker and transitions `RECLAIMING -> DESTROYED`.
-   *    If Docker `destroy()` fails, logs error, excludes from returned list, and leaves row `RECLAIMING`.
+   * 2. Exhaustively handles Docker container state (`'attached' | 'stopped' | 'not_found'`):
+   *    - `'attached'`: exports fresh snapshot, transitions `ACTIVE -> RECLAIMING` (`mode: 'live'`), removes container.
+   *    - `'stopped'`: salvages `/workspace` via `exportWorkspaceSnapshotById` BEFORE removal; on export failure,
+   *      leaves container `ACTIVE` for retry rather than wiping unsaved disk state.
+   *    - `'not_found'`: transitions `ACTIVE -> RECLAIMING` (`mode: 'dead'`, preserving snapshot) -> `DESTROYED`.
+   * 3. If Docker removal fails after entering `RECLAIMING`, logs error, excludes from returned list,
+   *    and leaves row `RECLAIMING` for `sweepReclaimingSandboxes()`.
    */
   public async reclaimIdleSandboxes(
     options: ReclaimIdleSandboxesOptions = {}
@@ -460,7 +444,7 @@ export class SandboxManager {
 
     return this.trackOperation(
       (async () => {
-        const candidates = await this.sandboxes.listIdleActive(cutoffMs, limit);
+        const candidates = await this.taskCoordinator.listIdleActiveSandboxes(cutoffMs, limit);
         const reclaimed: ReclaimedSandboxRecord[] = [];
 
         for (const candidate of candidates) {
@@ -476,23 +460,19 @@ export class SandboxManager {
                   return null;
                 }
 
-                const latestSession = await this.sessions.findById(candidate.sessionId);
-                if (!latestSession || latestSession.status !== 'READY') {
-                  return null;
-                }
-
-                const currentActive = await this.sandboxes.findActiveBySession(candidate.sessionId);
+                const readyState = await this.taskCoordinator.getReadySessionActiveSandbox(
+                  candidate.sessionId
+                );
                 if (
-                  !currentActive ||
-                  currentActive.id !== candidate.id ||
-                  currentActive.lastActiveAt > cutoffMs
+                  readyState.status !== 'ready' ||
+                  readyState.activeSandbox?.id !== candidate.id ||
+                  readyState.activeSandbox.lastActiveAt > cutoffMs
                 ) {
                   return null;
                 }
 
                 const handle = this.createHandle(candidate.sessionId);
-                // Do NOT swallow Docker errors: timeouts/daemon errors must skip this sweep.
-                const attached = await handle.attach(candidate.id);
+                const attachResult = await handle.attach(candidate.id);
 
                 if (this.shuttingDown || lockSignal.aborted) {
                   handle.detach();
@@ -500,35 +480,86 @@ export class SandboxManager {
                 }
 
                 let reclaimInput: BeginReclaimIdleSandboxInput;
-                if (attached) {
-                  const snapBytes = await this.exportBestEffortSnapshot(handle);
-                  if (!snapBytes) {
-                    console.warn(
-                      `[SandboxManager] Skipping idle reclamation for session "${candidate.sessionId}": failed to export workspace snapshot from live container "${candidate.id}".`
-                    );
-                    handle.detach();
-                    return null;
+                let needsDockerRemove = true;
+
+                switch (attachResult) {
+                  case 'attached': {
+                    const snapBytes = await this.exportBestEffortSnapshot(handle);
+                    if (!snapBytes) {
+                      console.warn(
+                        `[SandboxManager] Skipping idle reclamation for session "${candidate.sessionId}": failed to export workspace snapshot from live container "${candidate.id}".`
+                      );
+                      handle.detach();
+                      return null;
+                    }
+                    if (this.shuttingDown || lockSignal.aborted) {
+                      handle.detach();
+                      return null;
+                    }
+                    reclaimInput = {
+                      sessionId: candidate.sessionId,
+                      sandboxId: candidate.id,
+                      idleCutoffMs: cutoffMs,
+                      mode: 'live',
+                      workspaceSnapshot: snapBytes,
+                      now,
+                    };
+                    break;
                   }
-                  if (this.shuttingDown || lockSignal.aborted) {
-                    handle.detach();
-                    return null;
+                  case 'stopped': {
+                    // Container exited, but its rootfs overlay is still readable via `getArchive`.
+                    // Salvage `/workspace` before removing; skip if export fails so disk edits are not lost.
+                    let salvaged: Buffer | null;
+                    try {
+                      salvaged = await handle.exportWorkspaceSnapshotById(
+                        candidate.id,
+                        this.maxSnapshotBytes
+                      );
+                    } catch (exportErr) {
+                      console.warn(
+                        `[SandboxManager] Skipping idle reclamation for session "${candidate.sessionId}": failed to salvage snapshot from stopped container "${candidate.id}":`,
+                        exportErr
+                      );
+                      handle.detach();
+                      return null;
+                    }
+                    if (this.shuttingDown || lockSignal.aborted) {
+                      handle.detach();
+                      return null;
+                    }
+                    if (salvaged) {
+                      reclaimInput = {
+                        sessionId: candidate.sessionId,
+                        sandboxId: candidate.id,
+                        idleCutoffMs: cutoffMs,
+                        mode: 'live',
+                        workspaceSnapshot: salvaged,
+                        now,
+                      };
+                    } else {
+                      // Disappeared (404) concurrently between attach and getArchive
+                      needsDockerRemove = false;
+                      reclaimInput = {
+                        sessionId: candidate.sessionId,
+                        sandboxId: candidate.id,
+                        idleCutoffMs: cutoffMs,
+                        mode: 'dead',
+                        now,
+                      };
+                    }
+                    break;
                   }
-                  reclaimInput = {
-                    sessionId: candidate.sessionId,
-                    sandboxId: candidate.id,
-                    idleCutoffMs: cutoffMs,
-                    mode: 'live',
-                    workspaceSnapshot: snapBytes,
-                    now,
-                  };
-                } else {
-                  reclaimInput = {
-                    sessionId: candidate.sessionId,
-                    sandboxId: candidate.id,
-                    idleCutoffMs: cutoffMs,
-                    mode: 'dead',
-                    now,
-                  };
+                  case 'not_found': {
+                    needsDockerRemove = false;
+                    reclaimInput = {
+                      sessionId: candidate.sessionId,
+                      sandboxId: candidate.id,
+                      idleCutoffMs: cutoffMs,
+                      mode: 'dead',
+                      now,
+                    };
+                    break;
+                  }
                 }
 
                 const transition = await this.taskCoordinator.beginReclaimIdleSandbox(reclaimInput);
@@ -537,11 +568,11 @@ export class SandboxManager {
                   return null;
                 }
 
-                // Phase 2: container is now fenced in RECLAIMING; force-remove it on Docker
-                // (including exited `mode: 'dead'` containers that were stopped but not removed).
+                // Phase 2: container is fenced in RECLAIMING; force-remove unless confirmed 404.
                 try {
-                  await handle.removeById(candidate.id);
-                  this.recordLocalDestroyed(candidate.id);
+                  if (needsDockerRemove) {
+                    await handle.removeById(candidate.id);
+                  }
                   await this.taskCoordinator.markSandboxDestroyed(candidate.id, now);
                   return { sessionId: candidate.sessionId, sandboxId: candidate.id };
                 } catch (destroyErr) {
@@ -574,7 +605,7 @@ export class SandboxManager {
 
   /**
    * Retries Docker teardown for any `RECLAIMING` sandboxes left behind by prior transient
-   * `destroy()` failures, container replacements, or crashed `destroySession()` calls.
+   * `remove()` failures, container replacements, or crashed `destroySession()` calls.
    */
   public async sweepReclaimingSandboxes(
     options: SweepReclaimingSandboxesOptions = {}
@@ -588,7 +619,7 @@ export class SandboxManager {
 
     return this.trackOperation(
       (async () => {
-        const pending = await this.sandboxes.listReclaiming(limit);
+        const pending = await this.taskCoordinator.listReclaimingSandboxes(limit);
         const cleaned: ReclaimedSandboxRecord[] = [];
 
         for (const sb of pending) {
@@ -606,37 +637,14 @@ export class SandboxManager {
     );
   }
 
-  public async shutdown(options: { destroySandboxes?: boolean } = {}): Promise<void> {
+  /**
+   * Gracefully shuts down this stateless replica: rejects new operations and drains
+   * all in-flight work without disrupting `ACTIVE` containers managed in PostgreSQL.
+   */
+  public async shutdown(): Promise<void> {
     this.shuttingDown = true;
-    // Safe stateless multi-replica default: never tear down still-ACTIVE containers on replica shutdown.
-    const destroySandboxes = options.destroySandboxes ?? false;
-
     while (this.activeOperations.size > 0) {
       await Promise.allSettled([...this.activeOperations]);
     }
-
-    const entries = Array.from(this.locallyCreatedSandboxes.entries());
-    this.locallyCreatedSandboxes.clear();
-
-    await Promise.allSettled(
-      entries.map(async ([sandboxId, sessionId]) => {
-        this.safeCountDelta(-1);
-        const row = await this.sandboxes.findById(sandboxId).catch(() => null);
-        if (row?.status === 'RECLAIMING') {
-          await this.teardownReclaimingSandbox(sessionId, sandboxId);
-          return;
-        }
-        if (!destroySandboxes) {
-          return;
-        }
-        const handle = this.createHandle(sessionId);
-        try {
-          await handle.removeById(sandboxId);
-          await this.taskCoordinator.markSandboxDestroyed(sandboxId).catch(() => {});
-        } catch {
-          handle.detach();
-        }
-      })
-    );
   }
 }

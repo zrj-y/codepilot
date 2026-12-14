@@ -30,6 +30,34 @@ export interface SandboxFileEntry {
   size: number;
 }
 
+export type AttachSandboxResult = 'attached' | 'not_found' | 'stopped';
+
+export class SandboxOwnershipMismatchError extends Error {
+  public readonly containerId: string;
+  public readonly expectedSessionId: string;
+
+  constructor(containerId: string, expectedSessionId: string, action: string) {
+    super(
+      `Refusing to ${action} container ${containerId}: labels do not match managed session ${expectedSessionId}.`
+    );
+    this.name = 'SandboxOwnershipMismatchError';
+    this.containerId = containerId;
+    this.expectedSessionId = expectedSessionId;
+  }
+}
+
+export class SandboxSnapshotTooLargeError extends Error {
+  public readonly sizeBytes: number;
+  public readonly maxBytes: number;
+
+  constructor(sizeBytes: number, maxBytes: number) {
+    super(`Workspace snapshot exceeds maximum allowed size (${sizeBytes} > ${maxBytes} bytes).`);
+    this.name = 'SandboxSnapshotTooLargeError';
+    this.sizeBytes = sizeBytes;
+    this.maxBytes = maxBytes;
+  }
+}
+
 export interface HardenedSandboxOptions {
   sessionId: string;
   image?: string;
@@ -349,15 +377,18 @@ export class HardenedDockerSandbox {
 
   /**
    * Attaches this sandbox instance to an existing running container (used by stateless replicas).
-   * Verifies runtime state and managed session labels so stale or cross-session containers are rejected.
+   * - Returns `'attached'` when the container is running and matches this session's managed labels.
+   * - Returns `'not_found'` when Docker reports 404 (or empty container ID).
+   * - Returns `'stopped'` when the managed container exists for this session but is not running.
+   * - Throws on label mismatch (foreign/unmanaged container), destroyed sandbox, or transient Docker errors.
    */
-  public async attach(containerId: string): Promise<boolean> {
+  public async attach(containerId: string): Promise<AttachSandboxResult> {
     if (this.destroyed) {
       throw new Error('Cannot attach to a destroyed sandbox');
     }
     const normalizedId = containerId.trim();
     if (!normalizedId) {
-      return false;
+      return 'not_found';
     }
     if (this.container && this.containerId && this.containerId !== normalizedId) {
       throw new Error(
@@ -374,7 +405,7 @@ export class HardenedDockerSandbox {
         if (this.containerId === normalizedId) {
           this.detach();
         }
-        return false;
+        return 'not_found';
       }
       throw err;
     }
@@ -388,24 +419,24 @@ export class HardenedDockerSandbox {
       );
     }
 
-    if (info?.State?.Running !== true) {
-      if (this.containerId === normalizedId) {
-        this.detach();
-      }
-      return false;
-    }
-
     const labels = info?.Config?.Labels;
     if (
       labels?.['codepilot.managed'] !== 'true' ||
       labels?.['codepilot.session_id'] !== this.sessionId
     ) {
-      return false;
+      throw new SandboxOwnershipMismatchError(normalizedId, this.sessionId, 'attach to');
+    }
+
+    if (info?.State?.Running !== true) {
+      if (this.containerId === normalizedId) {
+        this.detach();
+      }
+      return 'stopped';
     }
 
     this.container = container;
     this.containerId = normalizedId;
-    return true;
+    return 'attached';
   }
 
   private ensureRunningContainer(): Docker.Container {
@@ -458,12 +489,7 @@ export class HardenedDockerSandbox {
     return content;
   }
 
-  /**
-   * Exports /workspace as an in-memory tar archive buffer for durable approval persistence.
-   * Rejects immediately if the archive exceeds maxBytes.
-   */
-  public async exportWorkspaceSnapshot(maxBytes = DEFAULT_MAX_SNAPSHOT_BYTES): Promise<Buffer> {
-    const container = this.ensureRunningContainer();
+  private async readWorkspaceArchive(container: Docker.Container, maxBytes: number): Promise<Buffer> {
     const archiveStream = await container.getArchive({ path: WORKSPACE_ROOT });
 
     return new Promise<Buffer>((resolve, reject) => {
@@ -483,11 +509,7 @@ export class HardenedDockerSandbox {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
         totalBytes += buf.length;
         if (totalBytes > maxBytes) {
-          fail(
-            new Error(
-              `Workspace snapshot exceeds maximum allowed size (${totalBytes} > ${maxBytes} bytes).`
-            )
-          );
+          fail(new SandboxSnapshotTooLargeError(totalBytes, maxBytes));
           return;
         }
         chunks.push(buf);
@@ -501,6 +523,60 @@ export class HardenedDockerSandbox {
 
       archiveStream.on('error', (err: Error) => fail(err));
     });
+  }
+
+  /**
+   * Exports /workspace as an in-memory tar archive buffer for durable approval persistence.
+   * Rejects with `SandboxSnapshotTooLargeError` if the archive exceeds `maxBytes`.
+   */
+  public async exportWorkspaceSnapshot(maxBytes = DEFAULT_MAX_SNAPSHOT_BYTES): Promise<Buffer> {
+    const container = this.ensureRunningContainer();
+    return this.readWorkspaceArchive(container, maxBytes);
+  }
+
+  /**
+   * Exports `/workspace` from any managed container (running OR already stopped/exited) by ID.
+   * - Returns `Buffer` when export succeeds.
+   * - Returns `null` when Docker reports 404 (container already removed).
+   * - Throws `SandboxOwnershipMismatchError` on label mismatch, `SandboxSnapshotTooLargeError`
+   *   when exceeding `maxBytes`, or the underlying error on transient Docker failures.
+   */
+  public async exportWorkspaceSnapshotById(
+    containerId: string,
+    maxBytes = DEFAULT_MAX_SNAPSHOT_BYTES
+  ): Promise<Buffer | null> {
+    const normalizedId = containerId.trim();
+    if (!normalizedId) {
+      return null;
+    }
+
+    const container = this.docker.getContainer(normalizedId);
+    let info: Docker.ContainerInspectInfo;
+    try {
+      info = await container.inspect();
+    } catch (err) {
+      if (isDockerNotFoundError(err)) {
+        return null;
+      }
+      throw err;
+    }
+
+    const labels = info?.Config?.Labels;
+    if (
+      labels?.['codepilot.managed'] !== 'true' ||
+      labels?.['codepilot.session_id'] !== this.sessionId
+    ) {
+      throw new SandboxOwnershipMismatchError(normalizedId, this.sessionId, 'export snapshot from');
+    }
+
+    try {
+      return await this.readWorkspaceArchive(container, maxBytes);
+    } catch (err) {
+      if (isDockerNotFoundError(err)) {
+        return null;
+      }
+      throw err;
+    }
   }
 
   /**
@@ -731,9 +807,7 @@ export class HardenedDockerSandbox {
       labels?.['codepilot.managed'] !== 'true' ||
       labels?.['codepilot.session_id'] !== this.sessionId
     ) {
-      throw new Error(
-        `Refusing to remove container ${normalizedId}: labels do not match managed session ${this.sessionId}.`
-      );
+      throw new SandboxOwnershipMismatchError(normalizedId, this.sessionId, 'remove');
     }
 
     if (info?.State?.Running === true) {

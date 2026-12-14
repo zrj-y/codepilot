@@ -67,7 +67,6 @@ export type {
 } from './sandbox/sandbox-manager.js';
 
 export interface SessionManagerMetricsHooks {
-  onSandboxCountChange?: (delta: number) => void;
   onTestRound?: (event: TestRoundEvent) => void;
   onApprovalIntercepted?: (pending: PendingApprovalPayload) => void;
   onApprovalResolved?: (decision: ApprovalDecision) => void;
@@ -102,15 +101,6 @@ export interface SessionFileContent {
   path: string;
   size: number;
   content: string;
-}
-
-export interface ShutdownOptions {
-  /**
-   * Whether to force-remove locally created containers that are still `ACTIVE` (default: false).
-   * Keep `false` during rolling multi-replica restarts so active containers used by other replicas
-   * are never disrupted; pass `true` only for single-node or test cleanup.
-   */
-  destroySandboxes?: boolean;
 }
 
 function generateId(prefix: string): string {
@@ -196,9 +186,6 @@ export class CodePilotSessionManager {
       });
 
     this.sandboxManager = new SandboxManager({
-      sessions: this.sessions,
-      sandboxes: this.sandboxes,
-      snapshots,
       taskCoordinator: this.taskCoordinator,
       lockManager: this.lockManager,
       sandboxFactory: options.sandboxFactory,
@@ -207,7 +194,6 @@ export class CodePilotSessionManager {
       onTerminalChunk: (sessionId, chunk) => {
         void this.enqueueEvent(sessionId, 'terminal_chunk', { ...chunk }).catch(() => {});
       },
-      onSandboxCountChange: options.metrics?.onSandboxCountChange,
     });
 
     this.turnExecutor = new TurnExecutor({
@@ -726,6 +712,14 @@ export class CodePilotSessionManager {
     return this.sandboxes.findActiveBySession(sessionId);
   }
 
+  /**
+   * Returns the authoritative cluster-wide count of `ACTIVE` sandboxes directly from PostgreSQL
+   * (zero cross-replica drift, safe for Prometheus gauges).
+   */
+  public countActiveSandboxes(): Promise<number> {
+    return this.taskCoordinator.countActiveSandboxes();
+  }
+
   public listSessions(limit = 50): Promise<SessionRecord[]> {
     return this.sessions.listRecent(limit);
   }
@@ -753,14 +747,14 @@ export class CodePilotSessionManager {
     }
   }
 
-  public async shutdown(options: ShutdownOptions = {}): Promise<void> {
+  public async shutdown(): Promise<void> {
     this.shuttingDown = true;
 
     for (const ac of this.sessionAbortControllers.values()) {
       ac.abort(new Error('SessionManager shutting down'));
     }
     await this.waitForBackgroundRuns();
-    await this.sandboxManager.shutdown(options);
+    await this.sandboxManager.shutdown();
 
     if (this.ownsGithubClient) {
       await this.githubClient.close().catch(() => {});

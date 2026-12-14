@@ -201,4 +201,16 @@ export class SandboxRepository {
       .orderBy(asc(sandboxes.updatedAt), asc(sandboxes.id))
       .limit(limit);
   }
+
+  /**
+   * Returns the authoritative cluster-wide count of `ACTIVE` sandboxes directly from PostgreSQL.
+   */
+  public async countActive(tx?: DrizzleDb): Promise<number> {
+    const executor = tx ?? this.db.client;
+    const [row] = await executor
+      .select({ count: sql<number>`CAST(COUNT(*) AS INTEGER)` })
+      .from(sandboxes)
+      .where(eq(sandboxes.status, 'ACTIVE'));
+    return Number(row?.count ?? 0);
+  }
 }

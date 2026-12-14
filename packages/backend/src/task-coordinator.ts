@@ -327,6 +327,10 @@ export type VerifyAndTouchActiveSandboxResult =
   | { status: 'session_not_ready'; sessionStatus: SessionStatus | 'missing' }
   | { status: 'changed'; activeSandbox: SandboxRecord | null };
 
+export type ReadySessionActiveSandboxResult =
+  | { status: 'ready'; session: SessionRecord; activeSandbox: SandboxRecord | null }
+  | { status: 'not_ready'; sessionStatus: SessionStatus | 'missing' };
+
 export interface DestroySessionResult {
   session: SessionRecord;
   /** All sandboxes belonging to this session that still need Docker teardown (`status = 'RECLAIMING'`). */
@@ -745,6 +749,40 @@ export class TaskCoordinator {
 
       return { status: 'active', sandbox: touched };
     });
+  }
+
+  /**
+   * Read-only lookup of a session's readiness and current `ACTIVE` sandbox row,
+   * exposed so `SandboxManager` never needs direct access to raw repositories.
+   */
+  public async getReadySessionActiveSandbox(
+    sessionId: string
+  ): Promise<ReadySessionActiveSandboxResult> {
+    const session = await this.sessions.findById(sessionId);
+    if (!session || session.status !== 'READY') {
+      return { status: 'not_ready', sessionStatus: session?.status ?? 'missing' };
+    }
+    const activeSandbox = await this.sandboxes.findActiveBySession(sessionId);
+    return { status: 'ready', session, activeSandbox };
+  }
+
+  public listIdleActiveSandboxes(
+    lastActiveBeforeMs: number,
+    limit = 100
+  ): Promise<SandboxRecord[]> {
+    return this.sandboxes.listIdleActive(lastActiveBeforeMs, limit);
+  }
+
+  public listReclaimingSandboxes(limit = 100): Promise<SandboxRecord[]> {
+    return this.sandboxes.listReclaiming(limit);
+  }
+
+  public countActiveSandboxes(): Promise<number> {
+    return this.sandboxes.countActive();
+  }
+
+  public findWorkspaceSnapshot(sessionId: string): Promise<WorkspaceSnapshotRecord | null> {
+    return this.snapshots.findBySessionId(sessionId);
   }
 
   public async saveWorkspaceSnapshot(

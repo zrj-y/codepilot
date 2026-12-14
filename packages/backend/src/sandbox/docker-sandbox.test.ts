@@ -3,6 +3,8 @@ import { PassThrough, Readable } from 'node:stream';
 import type Docker from 'dockerode';
 import {
   HardenedDockerSandbox,
+  SandboxOwnershipMismatchError,
+  SandboxSnapshotTooLargeError,
   resolveDockerOptions,
   verifySandboxRuntimeGate,
   resolveWorkspacePath,
@@ -321,7 +323,15 @@ describe('HardenedDockerSandbox', () => {
 
     const inspectById: Record<string, ReturnType<typeof vi.fn>> = {
       ctr_running: inspectRunning,
-      ctr_stopped: vi.fn().mockResolvedValue({ State: { Running: false } }),
+      ctr_stopped: vi.fn().mockResolvedValue({
+        State: { Running: false },
+        Config: {
+          Labels: {
+            'codepilot.managed': 'true',
+            'codepilot.session_id': 'sess_attach',
+          },
+        },
+      }),
       ctr_missing: vi.fn().mockRejectedValue(Object.assign(new Error('not found'), { statusCode: 404 })),
       ctr_unlabeled: vi.fn().mockResolvedValue({ State: { Running: true } }),
       ctr_other_sess: vi.fn().mockResolvedValue({
@@ -358,18 +368,18 @@ describe('HardenedDockerSandbox', () => {
       docker: mockDocker,
     });
 
-    expect(await sandbox.attach('')).toBe(false);
-    expect(await sandbox.attach('ctr_missing')).toBe(false);
-    expect(await sandbox.attach('ctr_stopped')).toBe(false);
-    expect(await sandbox.attach('ctr_unlabeled')).toBe(false);
-    expect(await sandbox.attach('ctr_other_sess')).toBe(false);
+    expect(await sandbox.attach('')).toBe('not_found');
+    expect(await sandbox.attach('ctr_missing')).toBe('not_found');
+    expect(await sandbox.attach('ctr_stopped')).toBe('stopped');
+    await expect(sandbox.attach('ctr_unlabeled')).rejects.toThrow(/labels do not match/);
+    await expect(sandbox.attach('ctr_other_sess')).rejects.toThrow(/labels do not match/);
     await expect(sandbox.attach('ctr_daemon_err')).rejects.toThrow('daemon unavailable');
 
-    expect(await sandbox.attach('ctr_running')).toBe(true);
+    expect(await sandbox.attach('ctr_running')).toBe('attached');
     expect(sandbox.id).toBe('ctr_running');
 
     // Accepts whitespace-padded id matching the already-bound normalized id
-    expect(await sandbox.attach(' ctr_running ')).toBe(true);
+    expect(await sandbox.attach(' ctr_running ')).toBe('attached');
     expect(sandbox.id).toBe('ctr_running');
 
     // Rejects binding to a different container while already attached
@@ -379,13 +389,21 @@ describe('HardenedDockerSandbox', () => {
     const res = await sandbox.exec('echo attached-ok');
     expect(res.stdout).toBe('attached-ok');
 
-    // Re-attaching same container after remote stop clears local handle and timer cleanly
-    inspectRunning.mockResolvedValueOnce({ State: { Running: false } });
-    expect(await sandbox.attach('ctr_running')).toBe(false);
+    // Re-attaching same container after remote stop clears local handle cleanly and reports 'stopped'
+    inspectRunning.mockResolvedValueOnce({
+      State: { Running: false },
+      Config: {
+        Labels: {
+          'codepilot.managed': 'true',
+          'codepilot.session_id': 'sess_attach',
+        },
+      },
+    });
+    expect(await sandbox.attach('ctr_running')).toBe('stopped');
     expect(sandbox.id).toBeNull();
 
     // Re-attach then detach: drops local references without stopping/removing remote container
-    expect(await sandbox.attach('ctr_running')).toBe(true);
+    expect(await sandbox.attach('ctr_running')).toBe('attached');
     sandbox.detach();
     expect(sandbox.id).toBeNull();
     expect(sandbox.isDestroyed).toBe(false);
@@ -568,11 +586,63 @@ describe('HardenedDockerSandbox', () => {
     // 404 already-removed container succeeds cleanly
     await expect(sandbox.removeById('ctr_missing')).resolves.toBeUndefined();
 
-    // Foreign container is never removed and throws
-    await expect(sandbox.removeById('ctr_foreign')).rejects.toThrow(/labels do not match/);
+    // Foreign container is never removed and throws SandboxOwnershipMismatchError
+    await expect(sandbox.removeById('ctr_foreign')).rejects.toThrow(SandboxOwnershipMismatchError);
     expect(foreignRemove).not.toHaveBeenCalled();
 
     // Transient Docker remove error propagates so RECLAIMING retries later
     await expect(sandbox.removeById('ctr_busy')).rejects.toThrow(/overlay2 device busy/);
+  });
+
+  it('exportWorkspaceSnapshotById salvages /workspace from stopped containers, returns null on 404, throws typed errors on oversize or label mismatch', async () => {
+    const tarPayload = Buffer.from('salvaged-tar-bytes');
+    const mockDocker = {
+      getContainer: (id: string) => {
+        if (id === 'ctr_stopped') {
+          return {
+            inspect: vi.fn().mockResolvedValue({
+              State: { Running: false },
+              Config: {
+                Labels: { 'codepilot.managed': 'true', 'codepilot.session_id': 'sess_salvage' },
+              },
+            }),
+            getArchive: vi.fn().mockResolvedValue(Readable.from([tarPayload])),
+          };
+        }
+        if (id === 'ctr_missing') {
+          return {
+            inspect: vi.fn().mockRejectedValue({ statusCode: 404, message: 'no such container' }),
+          };
+        }
+        if (id === 'ctr_foreign') {
+          return {
+            inspect: vi.fn().mockResolvedValue({
+              State: { Running: false },
+              Config: {
+                Labels: { 'codepilot.managed': 'true', 'codepilot.session_id': 'other_sess' },
+              },
+            }),
+          };
+        }
+        throw new Error(`unexpected id ${id}`);
+      },
+    } as unknown as Docker;
+
+    const sandbox = new HardenedDockerSandbox({
+      sessionId: 'sess_salvage',
+      runtime: 'runc',
+      docker: mockDocker,
+    });
+
+    const salvaged = await sandbox.exportWorkspaceSnapshotById('ctr_stopped', 1024);
+    expect(salvaged?.equals(tarPayload)).toBe(true);
+
+    await expect(sandbox.exportWorkspaceSnapshotById('ctr_stopped', 5)).rejects.toThrow(
+      SandboxSnapshotTooLargeError
+    );
+    expect(await sandbox.exportWorkspaceSnapshotById('ctr_missing', 1024)).toBeNull();
+    await expect(sandbox.exportWorkspaceSnapshotById('ctr_foreign', 1024)).rejects.toThrow(
+      SandboxOwnershipMismatchError
+    );
   });
 });
