@@ -32,11 +32,13 @@ export interface ReclaimIdleSandboxesOptions {
   idleTimeoutMs?: number;
   limit?: number;
   now?: number;
+  signal?: AbortSignal;
 }
 
 export interface SweepReclaimingSandboxesOptions {
   limit?: number;
   now?: number;
+  signal?: AbortSignal;
 }
 
 export interface ReclaimedSandboxRecord {
@@ -484,8 +486,8 @@ export class SandboxManager {
     const handle = this.createHandle(sessionId);
     try {
       await handle.removeById(sandboxId);
-      await this.taskCoordinator.markSandboxDestroyed(sandboxId, now);
-      return true;
+      const destroyed = await this.taskCoordinator.markSandboxDestroyed(sandboxId, now);
+      return destroyed !== null;
     } catch (err) {
       console.error(
         `[SandboxManager] Failed to tear down RECLAIMING sandbox "${sandboxId}" for session "${sessionId}"; left in RECLAIMING for retry:`,
@@ -527,7 +529,8 @@ export class SandboxManager {
   public async reclaimIdleSandboxes(
     options: ReclaimIdleSandboxesOptions = {}
   ): Promise<ReclaimedSandboxRecord[]> {
-    if (this.shuttingDown) {
+    const signal = options.signal;
+    if (this.shuttingDown || signal?.aborted) {
       return [];
     }
 
@@ -542,7 +545,7 @@ export class SandboxManager {
         const reclaimed: ReclaimedSandboxRecord[] = [];
 
         for (const candidate of candidates) {
-          if (this.shuttingDown) {
+          if (this.shuttingDown || signal?.aborted) {
             break;
           }
 
@@ -550,7 +553,10 @@ export class SandboxManager {
             const lockRes = await this.lockManager.withSessionLock(
               candidate.sessionId,
               async (lockSignal) => {
-                if (this.shuttingDown || lockSignal.aborted) {
+                const isCancelled = (): boolean =>
+                  this.shuttingDown || lockSignal.aborted || Boolean(signal?.aborted);
+
+                if (isCancelled()) {
                   return null;
                 }
 
@@ -568,7 +574,7 @@ export class SandboxManager {
                 const handle = this.createHandle(candidate.sessionId);
                 const attachResult = await handle.attach(candidate.id);
 
-                if (this.shuttingDown || lockSignal.aborted) {
+                if (isCancelled()) {
                   handle.detach();
                   return null;
                 }
@@ -586,7 +592,7 @@ export class SandboxManager {
                       handle.detach();
                       return null;
                     }
-                    if (this.shuttingDown || lockSignal.aborted) {
+                    if (isCancelled()) {
                       handle.detach();
                       return null;
                     }
@@ -617,7 +623,7 @@ export class SandboxManager {
                       handle.detach();
                       return null;
                     }
-                    if (this.shuttingDown || lockSignal.aborted) {
+                    if (isCancelled()) {
                       handle.detach();
                       return null;
                     }
@@ -667,8 +673,13 @@ export class SandboxManager {
                   if (needsDockerRemove) {
                     await handle.removeById(candidate.id);
                   }
-                  await this.taskCoordinator.markSandboxDestroyed(candidate.id, now);
-                  return { sessionId: candidate.sessionId, sandboxId: candidate.id };
+                  const destroyed = await this.taskCoordinator.markSandboxDestroyed(
+                    candidate.id,
+                    now
+                  );
+                  return destroyed
+                    ? { sessionId: candidate.sessionId, sandboxId: candidate.id }
+                    : null;
                 } catch (destroyErr) {
                   console.error(
                     `[SandboxManager] Failed to remove reclaimed sandbox "${candidate.id}" for session "${candidate.sessionId}"; left in RECLAIMING for retry:`,
@@ -704,7 +715,8 @@ export class SandboxManager {
   public async sweepReclaimingSandboxes(
     options: SweepReclaimingSandboxesOptions = {}
   ): Promise<ReclaimedSandboxRecord[]> {
-    if (this.shuttingDown) {
+    const signal = options.signal;
+    if (this.shuttingDown || signal?.aborted) {
       return [];
     }
 
@@ -717,7 +729,7 @@ export class SandboxManager {
         const cleaned: ReclaimedSandboxRecord[] = [];
 
         for (const sb of pending) {
-          if (this.shuttingDown) {
+          if (this.shuttingDown || signal?.aborted) {
             break;
           }
           const ok = await this.teardownReclaimingSandbox(sb.sessionId, sb.id, now);

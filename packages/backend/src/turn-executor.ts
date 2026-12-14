@@ -24,7 +24,6 @@ import type {
   ApprovalNodeInput,
   CircuitBreakerNodeInput,
   SessionRecord,
-  SessionRepository,
   SseEventType,
   TaskNodeRecord,
 } from './storage/index.js';
@@ -32,6 +31,7 @@ import {
   TaskStateTransitionError,
   type PiDeltaEntriesInput,
   type TaskCoordinator,
+  type TurnExecutionState,
 } from './task-coordinator.js';
 
 export interface TurnExecutorMetricsHooks {
@@ -41,7 +41,6 @@ export interface TurnExecutorMetricsHooks {
 }
 
 export interface TurnExecutorOptions {
-  sessions: SessionRepository;
   contextManager: ContextManager;
   taskCoordinator: TaskCoordinator;
   sandboxManager: SandboxManager;
@@ -78,6 +77,16 @@ export interface ResumeApprovalParams {
 
 function generateId(prefix: string): string {
   return `${prefix}_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+}
+
+function normalizeErrorText(raw: string, fallback: string): string {
+  const cleaned = raw.includes('\u0000') ? raw.replace(/\u0000/g, '') : raw;
+  return cleaned.trim().length > 0 ? cleaned : fallback;
+}
+
+function formatErrorMessage(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return normalizeErrorText(raw, fallback);
 }
 
 function parseApprovalNodeInput(node: TaskNodeRecord): ApprovalNodeInput {
@@ -215,11 +224,11 @@ async function executeApprovedTool(
 /**
  * Executes claimed agent turns and human-approval resumptions:
  * - Runs Pi SDK via `AgentRunner` with PostgreSQL `(active_task_id, current_node_id)` fenced checkpoints
- * - Commits terminal/waiting checkpoints atomically via `TaskCoordinator`
- * - Emits ordered SSE notifications after PostgreSQL commits succeed
+ * - Talks to PostgreSQL exclusively via `TaskCoordinator` (no raw repository dependencies)
+ * - Reconciles ambiguous commit errors against PostgreSQL MVCC state so terminal/waiting SSE
+ *   notifications are emitted if and only if PostgreSQL committed the matching state transition
  */
 export class TurnExecutor {
-  private readonly sessions: SessionRepository;
   private readonly contextManager: ContextManager;
   private readonly taskCoordinator: TaskCoordinator;
   private readonly sandboxManager: SandboxManager;
@@ -231,7 +240,6 @@ export class TurnExecutor {
   private readonly metrics?: TurnExecutorMetricsHooks;
 
   constructor(options: TurnExecutorOptions) {
-    this.sessions = options.sessions;
     this.contextManager = options.contextManager;
     this.taskCoordinator = options.taskCoordinator;
     this.sandboxManager = options.sandboxManager;
@@ -251,55 +259,133 @@ export class TurnExecutor {
     }
   }
 
+  /**
+   * Executes a `TaskCoordinator` turn state commit and reconciles ambiguous non-transition
+   * errors (e.g. connection drop after PG commit) against a single-statement MVCC read.
+   * - Returns `'committed'` iff PostgreSQL holds the expected transitioned state.
+   * - Returns `'fenced'` if PostgreSQL explicitly rejected ownership (`TaskStateTransitionError`).
+   * - Rethrows if the transaction rolled back or PostgreSQL could not confirm the transition.
+   */
+  private async commitOrReconcile(
+    commitFn: () => Promise<unknown>,
+    ids: { sessionId: string; taskId: string; turnNodeId: string },
+    isCommittedState: (state: TurnExecutionState) => boolean
+  ): Promise<'committed' | 'fenced'> {
+    try {
+      await commitFn();
+      return 'committed';
+    } catch (err) {
+      if (err instanceof TaskStateTransitionError) {
+        return 'fenced';
+      }
+      const state = await this.taskCoordinator
+        .getTurnExecutionState(ids.sessionId, ids.taskId, ids.turnNodeId)
+        .catch(() => null);
+      if (state && isCommittedState(state)) {
+        return 'committed';
+      }
+      throw err;
+    }
+  }
+
   public async failTurn(params: {
     sessionId: string;
     taskId: string;
     turnNodeId: string;
     errorMessage: string;
     piDelta?: PiDeltaEntriesInput;
-  }): Promise<void> {
-    let transitionedToFailed = false;
+  }): Promise<boolean> {
+    const errorMessage = normalizeErrorText(params.errorMessage, 'Agent turn failed.');
+    const isCommittedFailure = (state: TurnExecutionState): boolean =>
+      state.sessionStatus === 'READY' &&
+      state.taskStatus === 'FAILED' &&
+      state.turnNodeStatus === 'FAILED' &&
+      state.turnNodeReason === errorMessage;
+
+    let committed = false;
+
     try {
       await this.taskCoordinator.commitTurnFailed({
         sessionId: params.sessionId,
         taskId: params.taskId,
         turnNodeId: params.turnNodeId,
-        errorMessage: params.errorMessage,
+        errorMessage,
         piDelta: params.piDelta,
       });
-      transitionedToFailed = true;
-    } catch (err) {
-      if (err instanceof TaskStateTransitionError) {
+      committed = true;
+    } catch (firstErr) {
+      if (firstErr instanceof TaskStateTransitionError) {
         // Task is no longer RUNNING under this worker (destroyed, cancelled, waiting,
-        // completed, or superseded by a newer task). Do not emit stale failure events.
-        return;
+        // completed, or superseded by a newer task). Never emit stale failure events.
+        return false;
       }
+
       console.error(
-        `[TurnExecutor] Unexpected error committing FAILED state for task "${params.taskId}" in session "${params.sessionId}":`,
-        err
+        `[TurnExecutor] Error committing FAILED state for task "${params.taskId}" in session "${params.sessionId}":`,
+        firstErr
       );
+
+      // Reconcile against PostgreSQL (single-statement MVCC snapshot) to distinguish:
+      // (a) Ambiguous commit: PG committed Attempt 1 before the driver/network threw.
+      // (b) Rolled back while still RUNNING: retry minimal state-only commit without piDelta.
+      // (c) Concurrently destroyed / no longer RUNNING: stop without emitting stale SSE.
+      // (d) PG unreachable: stop without emitting a false done:FAILED contradicting PG.
+      const stateAfterFirst = await this.taskCoordinator
+        .getTurnExecutionState(params.sessionId, params.taskId, params.turnNodeId)
+        .catch(() => null);
+
+      if (!stateAfterFirst) {
+        return false;
+      }
+
+      if (isCommittedFailure(stateAfterFirst)) {
+        committed = true;
+      } else if (
+        stateAfterFirst.sessionStatus === 'READY' &&
+        stateAfterFirst.activeTaskId === params.taskId &&
+        stateAfterFirst.taskStatus === 'RUNNING' &&
+        stateAfterFirst.turnNodeStatus === 'RUNNING'
+      ) {
+        try {
+          await this.taskCoordinator.commitTurnFailed({
+            sessionId: params.sessionId,
+            taskId: params.taskId,
+            turnNodeId: params.turnNodeId,
+            errorMessage,
+          });
+          committed = true;
+        } catch (retryErr) {
+          if (retryErr instanceof TaskStateTransitionError) {
+            return false;
+          }
+          console.error(
+            `[TurnExecutor] Fallback state-only FAILED commit failed for task "${params.taskId}" in session "${params.sessionId}":`,
+            retryErr
+          );
+          const stateAfterRetry = await this.taskCoordinator
+            .getTurnExecutionState(params.sessionId, params.taskId, params.turnNodeId)
+            .catch(() => null);
+          if (stateAfterRetry && isCommittedFailure(stateAfterRetry)) {
+            committed = true;
+          }
+        }
+      }
     }
 
-    if (!transitionedToFailed) {
-      const latestSession = await this.sessions.findById(params.sessionId).catch(() => null);
-      if (
-        !latestSession ||
-        latestSession.status === 'DESTROYED' ||
-        latestSession.activeTaskId !== params.taskId
-      ) {
-        return;
-      }
+    if (!committed) {
+      return false;
     }
 
     await this.flushEvents(params.sessionId).catch(() => {});
     await this.emitEvent(params.sessionId, 'session_error', {
-      message: params.errorMessage,
+      message: errorMessage,
       taskId: params.taskId,
     }).catch(() => {});
     await this.emitEvent(params.sessionId, 'done', {
       status: 'FAILED',
       taskId: params.taskId,
     }).catch(() => {});
+    return true;
   }
 
   public async executeTurn(params: ExecuteTurnParams): Promise<void> {
@@ -308,7 +394,7 @@ export class TurnExecutor {
     let turnCommitted = false;
 
     try {
-      const latestSession = await this.sessions.findById(sessionId);
+      const latestSession = await this.taskCoordinator.getSession(sessionId);
       if (!latestSession || latestSession.status === 'DESTROYED') {
         turnCommitted = true;
         return;
@@ -368,21 +454,34 @@ export class TurnExecutor {
           reason: pending.reason,
         };
 
-        await this.taskCoordinator.commitTurnWaiting({
-          sessionId,
-          taskId,
-          turnNodeId,
-          turnReason: pending.reason,
-          waitingNode: {
-            id: pending.approvalId,
-            type: 'APPROVAL',
-            input: { ...approvalInput },
-          },
-          piDelta: result.piDelta,
-          message: assistantMsgInput,
-          workspaceSnapshot: snapshotBytes,
-        });
+        const commitStatus = await this.commitOrReconcile(
+          () =>
+            this.taskCoordinator.commitTurnWaiting({
+              sessionId,
+              taskId,
+              turnNodeId,
+              turnReason: pending.reason,
+              waitingNode: {
+                id: pending.approvalId,
+                type: 'APPROVAL',
+                input: { ...approvalInput },
+              },
+              piDelta: result.piDelta,
+              message: assistantMsgInput,
+              workspaceSnapshot: snapshotBytes,
+            }),
+          { sessionId, taskId, turnNodeId },
+          (state) =>
+            state.sessionStatus === 'READY' &&
+            state.activeTaskId === taskId &&
+            state.taskStatus === 'WAITING' &&
+            state.taskCurrentNodeId === pending.approvalId &&
+            state.turnNodeStatus === 'SUCCEEDED'
+        );
         turnCommitted = true;
+        if (commitStatus === 'fenced') {
+          return;
+        }
 
         this.safeMetric(() => this.metrics?.onApprovalIntercepted?.(pending));
         await this.flushEvents(sessionId).catch(() => {});
@@ -412,21 +511,34 @@ export class TurnExecutor {
           output: truncateToolOutput(cbEvent.output, this.maxToolOutputChars),
         };
 
-        await this.taskCoordinator.commitTurnWaiting({
-          sessionId,
-          taskId,
-          turnNodeId,
-          turnReason: `Circuit breaker tripped after ${cbEvent.consecutiveFailures}/${cbEvent.maxConsecutiveFailures} consecutive test failures.`,
-          waitingNode: {
-            id: cbNodeId,
-            type: 'CIRCUIT_BREAKER',
-            input: { ...cbInput },
-          },
-          piDelta: result.piDelta,
-          message: assistantMsgInput,
-          workspaceSnapshot: snapshotBytes,
-        });
+        const commitStatus = await this.commitOrReconcile(
+          () =>
+            this.taskCoordinator.commitTurnWaiting({
+              sessionId,
+              taskId,
+              turnNodeId,
+              turnReason: `Circuit breaker tripped after ${cbEvent.consecutiveFailures}/${cbEvent.maxConsecutiveFailures} consecutive test failures.`,
+              waitingNode: {
+                id: cbNodeId,
+                type: 'CIRCUIT_BREAKER',
+                input: { ...cbInput },
+              },
+              piDelta: result.piDelta,
+              message: assistantMsgInput,
+              workspaceSnapshot: snapshotBytes,
+            }),
+          { sessionId, taskId, turnNodeId },
+          (state) =>
+            state.sessionStatus === 'READY' &&
+            state.activeTaskId === taskId &&
+            state.taskStatus === 'WAITING' &&
+            state.taskCurrentNodeId === cbNodeId &&
+            state.turnNodeStatus === 'SUCCEEDED'
+        );
         turnCommitted = true;
+        if (commitStatus === 'fenced') {
+          return;
+        }
 
         this.safeMetric(() => this.metrics?.onCircuitBreakerTripped?.(cbEvent));
         await this.flushEvents(sessionId).catch(() => {});
@@ -460,15 +572,26 @@ export class TurnExecutor {
       }
 
       const snapshotBytes = await this.sandboxManager.exportBestEffortSnapshot(sandbox);
-      await this.taskCoordinator.commitTurnCompleted({
-        sessionId,
-        taskId,
-        turnNodeId,
-        piDelta: result.piDelta,
-        message: assistantMsgInput,
-        workspaceSnapshot: snapshotBytes,
-      });
+      const commitStatus = await this.commitOrReconcile(
+        () =>
+          this.taskCoordinator.commitTurnCompleted({
+            sessionId,
+            taskId,
+            turnNodeId,
+            piDelta: result.piDelta,
+            message: assistantMsgInput,
+            workspaceSnapshot: snapshotBytes,
+          }),
+        { sessionId, taskId, turnNodeId },
+        (state) =>
+          state.sessionStatus === 'READY' &&
+          state.taskStatus === 'COMPLETED' &&
+          state.turnNodeStatus === 'SUCCEEDED'
+      );
       turnCommitted = true;
+      if (commitStatus === 'fenced') {
+        return;
+      }
 
       await this.flushEvents(sessionId).catch(() => {});
       await this.emitEvent(sessionId, 'done', {
@@ -479,7 +602,7 @@ export class TurnExecutor {
       if (turnCommitted) {
         return;
       }
-      const errorMessage = err instanceof Error ? err.message : String(err);
+      const errorMessage = formatErrorMessage(err, 'Agent turn failed.');
       await this.failTurn({
         sessionId,
         taskId,
@@ -492,7 +615,7 @@ export class TurnExecutor {
   public async resumeAfterApproval(params: ResumeApprovalParams): Promise<void> {
     const { session, taskId, turnNodeId, approvalNode, decision, reason, signal } = params;
     try {
-      const latestSession = await this.sessions.findById(session.id);
+      const latestSession = await this.taskCoordinator.getSession(session.id);
       if (!latestSession || latestSession.status === 'DESTROYED') {
         return;
       }
@@ -526,6 +649,7 @@ export class TurnExecutor {
       const recorded = await this.taskCoordinator.recordApprovalOutcome({
         sessionId: session.id,
         taskId,
+        turnNodeId,
         approval: {
           toolCallId: approval.toolCallId,
           toolName: approval.toolName,
@@ -538,7 +662,7 @@ export class TurnExecutor {
         workspaceSnapshot: postExecSnapshot,
       });
 
-      const refreshedSession = (await this.sessions.findById(session.id)) ?? latestSession;
+      const refreshedSession = (await this.taskCoordinator.getSession(session.id)) ?? latestSession;
       await this.executeTurn({
         session: refreshedSession,
         taskId,
@@ -548,7 +672,7 @@ export class TurnExecutor {
         signal,
       });
     } catch (err) {
-      const errorMessage = err instanceof Error ? err.message : String(err);
+      const errorMessage = formatErrorMessage(err, 'Approval resume failed.');
       await this.failTurn({
         sessionId: session.id,
         taskId,

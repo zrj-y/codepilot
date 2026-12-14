@@ -574,4 +574,57 @@ describe('createPiAgentRunner (real Pi SDK headless integration)', () => {
       )
     ).toBe(false);
   });
+
+  it('returns outcome=failed with piDelta intact when streamFn throws or session.prompt throws directly', async () => {
+    const { sessions, contextManager } = await createDbHarness(500);
+    await sessions.insert({ id: 'sess_prompt_throw', createdAt: 1000, updatedAt: 1000 });
+
+    const { sandbox } = createMemorySandbox();
+    const throwingStreamFn = (() => {
+      throw new Error('Malformed request payload (400)');
+    }) as unknown as PiStreamFn;
+
+    const runner = createPiAgentRunner({
+      llmBaseUrl: 'http://127.0.0.1:19999/v1',
+      llmApiKey: 'test-key',
+      llmModel: 'mock-model',
+      streamFn: throwingStreamFn,
+    });
+
+    const result = await runner({
+      sessionId: 'sess_prompt_throw',
+      prompt: 'Check status',
+      contextManager,
+      sandbox,
+      signal: new AbortController().signal,
+      onEvent: async () => {},
+    });
+
+    expect(result.outcome).toBe('failed');
+    expect(result.errorMessage).toContain('Malformed request payload (400)');
+    expect(result.piDelta).toBeDefined();
+    expect(result.piDelta!.piSessionManager.getEntries().length).toBeGreaterThanOrEqual(1);
+
+    // Direct session.prompt() rejection (no configured model) also returns outcome=failed cleanly
+    const { ModelRuntime } = await import('@earendil-works/pi-coding-agent');
+    const emptyRuntime = await ModelRuntime.create({
+      refreshOnCreate: false,
+      authPath: undefined,
+      modelsPath: null,
+    });
+    const noModelRunner = createPiAgentRunner({
+      modelRuntime: emptyRuntime,
+    });
+    const directThrowResult = await noModelRunner({
+      sessionId: 'sess_prompt_throw',
+      prompt: 'Should fail preflight',
+      contextManager,
+      sandbox,
+      signal: new AbortController().signal,
+      onEvent: async () => {},
+    });
+    expect(directThrowResult.outcome).toBe('failed');
+    expect(directThrowResult.errorMessage).toBeTruthy();
+    expect(directThrowResult.piDelta).toBeDefined();
+  });
 });

@@ -1212,4 +1212,144 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
     await coordinator.markSandboxDestroyed('ctr_4', 12_200);
     expect(await sandboxes.listReclaiming()).toEqual([]);
   });
+
+  it('reads single-statement MVCC turn execution state across lifecycle transitions and fences recordApprovalOutcome by turnNodeId', async () => {
+    const { coordinator, contextEntries } = await createTestHarness();
+
+    expect(
+      await coordinator.getTurnExecutionState('missing_sess', 't1', 'n1')
+    ).toEqual({
+      sessionStatus: 'missing',
+      activeTaskId: null,
+      taskStatus: 'missing',
+      taskCurrentNodeId: null,
+      turnNodeStatus: 'missing',
+      turnNodeReason: null,
+    });
+
+    await coordinator.createSession({ id: 'sess_mvcc', now: 1_000 });
+    await coordinator.activateSandbox({ sessionId: 'sess_mvcc', sandboxId: 'ctr_1', now: 1_100 });
+
+    const piSm = PiSessionManager.inMemory('/workspace', { id: 'sess_mvcc' });
+    const uId = piSm.appendMessage({ role: 'user', content: 'push', timestamp: 1_200 });
+
+    await coordinator.startUserTurn({
+      sessionId: 'sess_mvcc',
+      taskId: 'task_m1',
+      turnNodeId: 'turn_m1',
+      messageId: 'msg_m1',
+      content: 'push',
+      userContextEntry: piSm.getEntry(uId)!,
+      now: 1_200,
+    });
+
+    expect(
+      await coordinator.getTurnExecutionState('sess_mvcc', 'task_m1', 'turn_m1')
+    ).toEqual({
+      sessionStatus: 'READY',
+      activeTaskId: 'task_m1',
+      taskStatus: 'RUNNING',
+      taskCurrentNodeId: 'turn_m1',
+      turnNodeStatus: 'RUNNING',
+      turnNodeReason: null,
+    });
+
+    piSm.appendMessage(makeAssistantToolCallMessage('tc_m1', 'bash', 'git push origin main'));
+    piSm.appendMessage({
+      role: 'toolResult',
+      toolCallId: 'tc_m1',
+      toolName: 'bash',
+      content: [{ type: 'text', text: 'WAITING_APPROVAL:appr_m1:Session paused awaiting human approval.' }],
+      isError: true,
+      timestamp: 1_250,
+    });
+
+    await coordinator.commitTurnWaiting({
+      sessionId: 'sess_mvcc',
+      taskId: 'task_m1',
+      turnNodeId: 'turn_m1',
+      waitingNode: {
+        id: 'appr_m1',
+        type: 'APPROVAL',
+        input: {
+          toolCallId: 'tc_m1',
+          toolName: 'bash',
+          toolArgs: { command: 'git push origin main' },
+          commandOrArgs: 'git push origin main',
+          riskLevel: 'HIGH',
+          ruleId: 'bash_git_push',
+          reason: 'requires approval',
+        },
+      },
+      piDelta: { piSessionManager: piSm, committedEntryIds: [uId] },
+      now: 1_300,
+    });
+
+    expect(
+      await coordinator.getTurnExecutionState('sess_mvcc', 'task_m1', 'turn_m1')
+    ).toEqual({
+      sessionStatus: 'READY',
+      activeTaskId: 'task_m1',
+      taskStatus: 'WAITING',
+      taskCurrentNodeId: 'appr_m1',
+      turnNodeStatus: 'SUCCEEDED',
+      turnNodeReason: null,
+    });
+
+    const claimed = await coordinator.claimWaitingNode({
+      sessionId: 'sess_mvcc',
+      nodeId: 'appr_m1',
+      outcome: 'SUCCEEDED',
+      mode: 'resume',
+      nextTurnNodeId: 'turn_m2',
+      now: 1_400,
+    });
+    expect(claimed.status).toBe('claimed');
+
+    // Wrong turnNodeId is fenced by recordApprovalOutcome
+    await expect(
+      coordinator.recordApprovalOutcome({
+        sessionId: 'sess_mvcc',
+        taskId: 'task_m1',
+        turnNodeId: 'wrong_turn_node',
+        approval: { toolCallId: 'tc_m1', toolName: 'bash', commandOrArgs: 'git push origin main' },
+        decision: 'APPROVE',
+        execOutcome: { isError: false, output: 'pushed' },
+        messageId: 'msg_fenced',
+        now: 1_450,
+      })
+    ).rejects.toThrow(TaskStateTransitionError);
+
+    // Matching turnNodeId succeeds
+    await coordinator.recordApprovalOutcome({
+      sessionId: 'sess_mvcc',
+      taskId: 'task_m1',
+      turnNodeId: 'turn_m2',
+      approval: { toolCallId: 'tc_m1', toolName: 'bash', commandOrArgs: 'git push origin main' },
+      decision: 'APPROVE',
+      execOutcome: { isError: false, output: 'pushed' },
+      messageId: 'msg_ok',
+      now: 1_460,
+    });
+    expect((await contextEntries.listBySession('sess_mvcc')).length).toBeGreaterThanOrEqual(3);
+
+    await coordinator.commitTurnFailed({
+      sessionId: 'sess_mvcc',
+      taskId: 'task_m1',
+      turnNodeId: 'turn_m2',
+      errorMessage: 'upstream timeout',
+      now: 1_500,
+    });
+
+    expect(
+      await coordinator.getTurnExecutionState('sess_mvcc', 'task_m1', 'turn_m2')
+    ).toEqual({
+      sessionStatus: 'READY',
+      activeTaskId: null,
+      taskStatus: 'FAILED',
+      taskCurrentNodeId: 'turn_m2',
+      turnNodeStatus: 'FAILED',
+      turnNodeReason: 'upstream timeout',
+    });
+  });
 });

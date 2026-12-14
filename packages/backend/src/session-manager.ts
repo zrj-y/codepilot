@@ -17,6 +17,15 @@ import {
   type SweepReclaimingSandboxesOptions,
 } from './sandbox/sandbox-manager.js';
 import {
+  DEFAULT_REAPER_INTERVAL_MS,
+  DEFAULT_REAPER_LIMIT,
+  SandboxReaper,
+  type IdleReaperCycleSummary,
+  type IdleReaperOptions,
+  type SandboxReaperPhase,
+  type SandboxReaperState,
+} from './sandbox/sandbox-reaper.js';
+import {
   ApprovalConflictError,
   ApprovalNotFoundError,
   SessionBusyError,
@@ -64,6 +73,15 @@ export {
   SessionStateError,
   TaskNodeNotFoundError,
 } from './session-errors.js';
+export {
+  DEFAULT_REAPER_INTERVAL_MS,
+  DEFAULT_REAPER_LIMIT,
+  SandboxReaper,
+  type IdleReaperCycleSummary,
+  type IdleReaperOptions,
+  type SandboxReaperPhase,
+  type SandboxReaperState,
+} from './sandbox/sandbox-reaper.js';
 export type {
   ReclaimIdleSandboxesOptions,
   ReclaimedSandboxRecord,
@@ -95,6 +113,10 @@ export interface CodePilotSessionManagerOptions {
   llmBaseUrl?: string;
   llmModel?: string;
   customSecurityRules?: SecurityRule[];
+  /** Optional default configuration applied when `startIdleReaper()` is invoked. */
+  idleReaper?: IdleReaperOptions;
+  /** Automatically start the background idle/reclaiming reaper in the constructor (default: false). */
+  autoStartIdleReaper?: boolean;
 }
 
 export interface CreateSessionInput {
@@ -130,6 +152,8 @@ export class CodePilotSessionManager {
   private readonly githubClient: GithubMcpClient;
   private readonly ownsGithubClient: boolean;
   private readonly sandboxManager: SandboxManager;
+  private readonly sandboxReaper: SandboxReaper;
+  private readonly defaultIdleReaperOptions?: IdleReaperOptions;
   private readonly turnExecutor: TurnExecutor;
   private readonly metrics?: SessionManagerMetricsHooks;
   private readonly maxSnapshotBytes: number;
@@ -203,8 +227,13 @@ export class CodePilotSessionManager {
       },
     });
 
+    this.defaultIdleReaperOptions = options.idleReaper;
+    this.sandboxReaper = new SandboxReaper({
+      reclaimIdleSandboxes: (reclaimOpts) => this.reclaimIdleSandboxes(reclaimOpts),
+      sweepReclaimingSandboxes: (sweepOpts) => this.sweepReclaimingSandboxes(sweepOpts),
+    });
+
     this.turnExecutor = new TurnExecutor({
-      sessions: this.sessions,
       contextManager,
       taskCoordinator: this.taskCoordinator,
       sandboxManager: this.sandboxManager,
@@ -215,6 +244,10 @@ export class CodePilotSessionManager {
       flushEvents: (sessionId) => this.flushEvents(sessionId),
       metrics: options.metrics,
     });
+
+    if (options.autoStartIdleReaper) {
+      this.startIdleReaper();
+    }
   }
 
   private enqueueEvent(
@@ -681,6 +714,34 @@ export class CodePilotSessionManager {
     return this.sandboxManager.sweepReclaimingSandboxes(options);
   }
 
+  /**
+   * Starts the re-entrancy-safe background maintenance loop (`sweepReclaimingSandboxes`
+   * followed by `reclaimIdleSandboxes`). Idempotent while already running; throws
+   * `SessionStateError` if shutting down or while a prior `stopIdleReaper()` is draining.
+   */
+  public startIdleReaper(options?: IdleReaperOptions): void {
+    if (this.shuttingDown) {
+      throw new SessionStateError('SessionManager is shutting down.');
+    }
+    const merged: IdleReaperOptions = {
+      ...this.defaultIdleReaperOptions,
+      ...options,
+    };
+    this.sandboxReaper.start(merged);
+  }
+
+  /**
+   * Cancels any scheduled maintenance timer, signals any in-flight sweep to stop cleanly
+   * between candidates, and awaits full drain before resolving.
+   */
+  public stopIdleReaper(): Promise<void> {
+    return this.sandboxReaper.stop();
+  }
+
+  public isIdleReaperRunning(): boolean {
+    return this.sandboxReaper.isRunning;
+  }
+
   public async subscribeEvents(
     sessionId: string,
     lastEventId: number,
@@ -755,10 +816,15 @@ export class CodePilotSessionManager {
   public async shutdown(): Promise<void> {
     this.shuttingDown = true;
 
+    const reaperStopPromise = this.sandboxReaper.stop();
+    const sandboxDrainPromise = this.sandboxManager.shutdown();
+
     for (const ac of this.sessionAbortControllers.values()) {
       ac.abort(new Error('SessionManager shutting down'));
     }
-    await this.waitForBackgroundRuns();
+
+    await Promise.all([reaperStopPromise, this.waitForBackgroundRuns(), sandboxDrainPromise]);
+    // Re-drain in case an aborting background run launched a final tracked sandbox op before exiting.
     await this.sandboxManager.shutdown();
 
     if (this.ownsGithubClient) {

@@ -1771,4 +1771,345 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
     expect(await peerReplica.countActiveSandboxes()).toBe(0);
     await peerReplica.shutdown();
   });
+
+  it('runs background startIdleReaper/stopIdleReaper cycles, drains cleanly on shutdown, and avoids multi-replica double-reporting on sweepReclaimingSandboxes', async () => {
+    const { db, lockManager, eventCache } = await createInfra();
+    const cluster = new FakeSandboxCluster();
+
+    const manager = new CodePilotSessionManager({
+      db,
+      lockManager,
+      eventCache,
+      sandboxFactory: cluster.createFactory(),
+      agentRunner: async () => ({ outcome: 'completed', assistantText: 'ok' }),
+    });
+
+    const { SandboxRepository } = await import('./storage/index.js');
+    const sandboxRepo = new SandboxRepository(db);
+
+    const idleSess = await manager.createSession({ files: { 'reaper.txt': 'persisted-by-reaper' } });
+    const stuckReclaiming = await manager.createSession({ files: { 'old.txt': 'x' } });
+    await sandboxRepo.markReclaiming(stuckReclaiming.sandboxId);
+
+    // Wait briefly so idleSess exceeds the 15ms idleTimeoutMs configured for this test
+    await new Promise((r) => setTimeout(r, 25));
+
+    let resolveReaped!: () => void;
+    const reapedPromise = new Promise<void>((resolve) => {
+      resolveReaped = resolve;
+    });
+    const sweptIds: string[] = [];
+    const reclaimedIds: string[] = [];
+
+    expect(manager.isIdleReaperRunning()).toBe(false);
+    manager.startIdleReaper({
+      intervalMs: 20,
+      idleTimeoutMs: 15,
+      runImmediately: true,
+      onCycleComplete: (summary) => {
+        for (const s of summary.sweptReclaiming) sweptIds.push(s.sandboxId);
+        for (const r of summary.reclaimedIdle) reclaimedIds.push(r.sandboxId);
+        if (
+          sweptIds.includes(stuckReclaiming.sandboxId) &&
+          reclaimedIds.includes(idleSess.sandboxId)
+        ) {
+          resolveReaped();
+        }
+      },
+    });
+    expect(manager.isIdleReaperRunning()).toBe(true);
+
+    await reapedPromise;
+    await manager.stopIdleReaper();
+    expect(manager.isIdleReaperRunning()).toBe(false);
+
+    expect(cluster.containers.get(stuckReclaiming.sandboxId)?.removed).toBe(true);
+    expect(cluster.containers.get(idleSess.sandboxId)?.removed).toBe(true);
+    expect((await sandboxRepo.findById(stuckReclaiming.sandboxId))?.status).toBe('DESTROYED');
+    expect((await sandboxRepo.findById(idleSess.sandboxId))?.status).toBe('DESTROYED');
+    expect(await manager.getActiveSandbox(idleSess.sessionId)).toBeNull();
+
+    // Snapshot survived idle reclamation without cold-starting a new container
+    const countBeforeRead = cluster.containers.size;
+    const files = await manager.getSessionFiles(idleSess.sessionId);
+    expect(files.files.find((f) => f.path === 'reaper.txt')?.content).toBe('persisted-by-reaper');
+    expect(cluster.containers.size).toBe(countBeforeRead);
+
+    // Multi-replica concurrent sweepReclaimingSandboxes: only ONE replica wins RECLAIMING -> DESTROYED
+    const sRace = await manager.createSession({ files: { 'race.txt': '1' } });
+    await sandboxRepo.markReclaiming(sRace.sandboxId);
+    const replica2 = new CodePilotSessionManager({
+      db,
+      lockManager,
+      eventCache,
+      sandboxFactory: cluster.createFactory(),
+      agentRunner: async () => ({ outcome: 'completed', assistantText: 'ok' }),
+    });
+    const [sweepA, sweepB] = await Promise.all([
+      manager.sweepReclaimingSandboxes(),
+      replica2.sweepReclaimingSandboxes(),
+    ]);
+    expect(sweepA.length + sweepB.length).toBe(1);
+    expect(cluster.containers.get(sRace.sandboxId)?.removed).toBe(true);
+    await replica2.shutdown();
+
+    // shutdown() auto-stops & drains an active reaper and blocks restarting afterward
+    let inFlightStarted!: () => void;
+    const inFlightStartedPromise = new Promise<void>((r) => {
+      inFlightStarted = r;
+    });
+    let releaseInFlight!: () => void;
+    const inFlightGate = new Promise<void>((r) => {
+      releaseInFlight = r;
+    });
+    const sweepSpy = vi
+      .spyOn((manager as any).sandboxManager, 'sweepReclaimingSandboxes')
+      .mockImplementationOnce(async () => {
+        inFlightStarted();
+        await inFlightGate;
+        return [];
+      });
+
+    manager.startIdleReaper({ intervalMs: 25, runImmediately: true });
+    await inFlightStartedPromise;
+
+    let shutdownResolved = false;
+    const shutdownPromise = manager.shutdown().then(() => {
+      shutdownResolved = true;
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(shutdownResolved).toBe(false);
+
+    releaseInFlight();
+    await shutdownPromise;
+    sweepSpy.mockRestore();
+
+    expect(shutdownResolved).toBe(true);
+    expect(manager.isIdleReaperRunning()).toBe(false);
+    expect(() => manager.startIdleReaper()).toThrow(SessionStateError);
+  });
+
+  it('keeps PostgreSQL and SSE strictly aligned across poison piDelta fallback, ambiguous commit acks, and rolled-back DB failures', async () => {
+    const { db, lockManager, eventCache } = await createInfra();
+    const cluster = new FakeSandboxCluster();
+
+    const { SessionManager: PiSessionManager } = await import('@earendil-works/pi-coding-agent');
+    const { ContextEntryRepository } = await import('./storage/index.js');
+    const contextEntryRepo = new ContextEntryRepository(db);
+
+    // 1. Poison piDelta (ContextEntryConflictError) -> failTurn reconciles PG, retries state-only
+    //    commitTurnFailed without piDelta, releases activeTaskId, and emits session_error + done:FAILED.
+    let mode: 'poison_delta' | 'ambiguous_fail' | 'persistent_db_fail' | 'ambiguous_complete' | 'ambiguous_waiting' =
+      'poison_delta';
+
+    const manager = new CodePilotSessionManager({
+      db,
+      lockManager,
+      eventCache,
+      sandboxFactory: cluster.createFactory(),
+      agentRunner: async (ctx) => {
+        if (mode === 'poison_delta') {
+          const sm = PiSessionManager.inMemory('/workspace', { id: ctx.sessionId });
+          const entryId = sm.appendMessage({ role: 'user', content: 'poison-new', timestamp: Date.now() });
+          // Pre-insert conflicting payload for the same entryId so persistDeltaEntries throws ContextEntryConflictError
+          await contextEntryRepo.insertIgnoreConflict({
+            sessionId: ctx.sessionId,
+            entryId,
+            parentEntryId: null,
+            entryType: 'message',
+            payload: { type: 'message', id: entryId, message: { role: 'user', content: 'different-stored' } },
+          });
+          return {
+            outcome: 'failed',
+            assistantText: '',
+            errorMessage: 'Model failed with poison delta',
+            piDelta: { piSessionManager: sm, committedEntryIds: [] },
+          };
+        }
+        if (mode === 'ambiguous_fail') {
+          return {
+            outcome: 'failed',
+            assistantText: '',
+            errorMessage: 'Simulated ambiguous fail',
+          };
+        }
+        if (mode === 'persistent_db_fail') {
+          return {
+            outcome: 'failed',
+            assistantText: '',
+            errorMessage: 'Simulated rolled-back fail',
+          };
+        }
+        if (mode === 'ambiguous_complete') {
+          return {
+            outcome: 'completed',
+            assistantText: 'Completed before socket drop',
+          };
+        }
+        return {
+          outcome: 'waiting_approval',
+          assistantText: 'Needs push approval',
+          interceptedApproval: {
+            approvalId: 'appr_ambig_1',
+            toolCallId: 'tc_ambig',
+            toolName: 'bash',
+            toolArgs: { command: 'git push origin main' },
+            commandOrArgs: 'git push origin main',
+            riskLevel: 'HIGH',
+            ruleId: 'bash_git_push',
+            reason: 'Push requires approval',
+          },
+        };
+      },
+    });
+
+    const coordinator = (manager as any).taskCoordinator;
+
+    // Case 1: Poison piDelta fallback
+    const s1 = await manager.createSession();
+    const events1: SseEventEnvelope[] = [];
+    const unsub1 = await manager.subscribeEvents(s1.sessionId, 0, (ev) => {
+      events1.push(ev);
+    });
+    const t1 = await manager.sendMessage(s1.sessionId, 'trigger poison delta');
+    await manager.waitForBackgroundRuns();
+    await unsub1();
+
+    expect((await manager.getSession(s1.sessionId))?.activeTaskId).toBeNull();
+    expect((await manager.listTasks(s1.sessionId))[0]?.status).toBe('FAILED');
+    expect(events1.some((e) => e.type === 'session_error' && e.payload.taskId === t1.taskId)).toBe(
+      true
+    );
+    expect(
+      events1.some(
+        (e) => e.type === 'done' && e.payload.status === 'FAILED' && e.payload.taskId === t1.taskId
+      )
+    ).toBe(true);
+
+    // Case 2: Ambiguous commit on commitTurnFailed (commits in PG, then throws ECONNRESET)
+    mode = 'ambiguous_fail';
+    const origCommitFailed = coordinator.commitTurnFailed.bind(coordinator);
+    const ambigFailSpy = vi
+      .spyOn(coordinator, 'commitTurnFailed')
+      .mockImplementationOnce(async (input: any) => {
+        await origCommitFailed(input);
+        throw new Error('ECONNRESET after PG commit');
+      });
+
+    const events2: SseEventEnvelope[] = [];
+    const unsub2 = await manager.subscribeEvents(s1.sessionId, events1.at(-1)?.eventId ?? 0, (ev) => {
+      events2.push(ev);
+    });
+    const t2 = await manager.sendMessage(s1.sessionId, 'trigger ambiguous fail');
+    await manager.waitForBackgroundRuns();
+    await unsub2();
+    ambigFailSpy.mockRestore();
+
+    expect((await manager.getSession(s1.sessionId))?.activeTaskId).toBeNull();
+    expect((await manager.listTasks(s1.sessionId)).find((t) => t.id === t2.taskId)?.status).toBe(
+      'FAILED'
+    );
+    expect(
+      events2.some(
+        (e) => e.type === 'done' && e.payload.status === 'FAILED' && e.payload.taskId === t2.taskId
+      )
+    ).toBe(true);
+
+    // Case 3: Ambiguous commit on commitTurnCompleted (commits in PG, then throws ECONNRESET)
+    mode = 'ambiguous_complete';
+    const origCommitCompleted = coordinator.commitTurnCompleted.bind(coordinator);
+    const ambigCompleteSpy = vi
+      .spyOn(coordinator, 'commitTurnCompleted')
+      .mockImplementationOnce(async (input: any) => {
+        await origCommitCompleted(input);
+        throw new Error('ECONNRESET after COMPLETED commit');
+      });
+
+    const events3: SseEventEnvelope[] = [];
+    const unsub3 = await manager.subscribeEvents(s1.sessionId, events2.at(-1)?.eventId ?? 0, (ev) => {
+      events3.push(ev);
+    });
+    const t3 = await manager.sendMessage(s1.sessionId, 'trigger ambiguous complete');
+    await manager.waitForBackgroundRuns();
+    await unsub3();
+    ambigCompleteSpy.mockRestore();
+
+    expect((await manager.getSession(s1.sessionId))?.activeTaskId).toBeNull();
+    expect((await manager.listTasks(s1.sessionId)).find((t) => t.id === t3.taskId)?.status).toBe(
+      'COMPLETED'
+    );
+    expect(
+      events3.some(
+        (e) => e.type === 'done' && e.payload.status === 'READY' && e.payload.taskId === t3.taskId
+      )
+    ).toBe(true);
+    expect(events3.some((e) => e.type === 'session_error')).toBe(false);
+
+    // Case 4: Ambiguous commit on commitTurnWaiting (commits in PG, then throws ECONNRESET)
+    mode = 'ambiguous_waiting';
+    const origCommitWaiting = coordinator.commitTurnWaiting.bind(coordinator);
+    const ambigWaitSpy = vi
+      .spyOn(coordinator, 'commitTurnWaiting')
+      .mockImplementationOnce(async (input: any) => {
+        await origCommitWaiting(input);
+        throw new Error('ECONNRESET after WAITING commit');
+      });
+
+    const events4: SseEventEnvelope[] = [];
+    const unsub4 = await manager.subscribeEvents(s1.sessionId, events3.at(-1)?.eventId ?? 0, (ev) => {
+      events4.push(ev);
+    });
+    const t4 = await manager.sendMessage(s1.sessionId, 'trigger ambiguous waiting');
+    await manager.waitForBackgroundRuns();
+    await unsub4();
+    ambigWaitSpy.mockRestore();
+
+    expect((await manager.listTasks(s1.sessionId)).find((t) => t.id === t4.taskId)?.status).toBe(
+      'WAITING'
+    );
+    expect(events4.some((e) => e.type === 'approval_required' && e.payload.approvalId === 'appr_ambig_1')).toBe(
+      true
+    );
+    expect(
+      events4.some(
+        (e) =>
+          e.type === 'done' &&
+          e.payload.status === 'WAITING_APPROVAL' &&
+          e.payload.approvalId === 'appr_ambig_1'
+      )
+    ).toBe(true);
+
+    // Case 5: Persistent DB failure rolling back BOTH attempts -> PG stays RUNNING, ZERO false done:FAILED!
+    const s5 = await manager.createSession();
+    mode = 'persistent_db_fail';
+    const rollbackSpy = vi
+      .spyOn(coordinator, 'commitTurnFailed')
+      .mockRejectedValue(new Error('PG connection refused'));
+
+    const events5: SseEventEnvelope[] = [];
+    const unsub5 = await manager.subscribeEvents(s5.sessionId, 0, (ev) => {
+      events5.push(ev);
+    });
+    const t5 = await manager.sendMessage(s5.sessionId, 'trigger rolled-back fail');
+    await manager.waitForBackgroundRuns();
+    await unsub5();
+    rollbackSpy.mockRestore();
+
+    // PG is still RUNNING (did not commit) and SSE emitted ZERO contradictory session_error / done:FAILED
+    expect((await manager.getSession(s5.sessionId))?.activeTaskId).toBe(t5.taskId);
+    expect((await manager.listTasks(s5.sessionId))[0]?.status).toBe('RUNNING');
+    expect(events5.some((e) => e.type === 'session_error')).toBe(false);
+    expect(events5.some((e) => e.type === 'done')).toBe(false);
+
+    // Self-heal when PG recovers: next sendMessage acquires Redis lock and auto-recovers orphaned RUNNING task!
+    mode = 'ambiguous_complete';
+    const t6 = await manager.sendMessage(s5.sessionId, 'recover after PG blip');
+    await manager.waitForBackgroundRuns();
+    const s5Tasks = await manager.listTasks(s5.sessionId);
+    expect(s5Tasks.find((t) => t.id === t5.taskId)?.status).toBe('FAILED');
+    expect(s5Tasks.find((t) => t.id === t6.taskId)?.status).toBe('COMPLETED');
+
+    await manager.shutdown();
+  });
 });

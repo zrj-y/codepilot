@@ -509,15 +509,25 @@ export function createPiAgentRunner(config: PiAgentRunnerConfig = {}): AgentRunn
     if (checkpointError) {
       throw checkpointError;
     }
-    if (promptError) {
-      throw promptError;
-    }
 
     const assistantText = assistantParts.join('\n\n');
     const piDelta: PiDeltaEntriesInput = {
       piSessionManager,
       committedEntryIds: Array.from(committedEntryIds),
     };
+
+    if (promptError) {
+      const rawMessage = promptError instanceof Error ? promptError.message : String(promptError);
+      const errorMessage =
+        rawMessage.trim().length > 0 ? rawMessage : 'Agent prompt execution failed.';
+      return {
+        outcome: 'failed',
+        assistantText,
+        errorMessage,
+        // Never persist a dangling WAITING_APPROVAL placeholder if prompt() failed after interception.
+        ...(interceptedApproval ? {} : { piDelta }),
+      };
+    }
 
     if (interceptedApproval) {
       return {

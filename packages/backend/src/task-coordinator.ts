@@ -12,6 +12,8 @@ import {
   SandboxRepository,
   sandboxes as sandboxesTable,
   sessions as sessionsTable,
+  taskNodes as taskNodesTable,
+  tasks as tasksTable,
   workspaceSnapshots as workspaceSnapshotsTable,
   type ApprovalDecision,
   type Database,
@@ -28,9 +30,11 @@ import {
   type SnapshotRepository,
   type TaskNodeRecord,
   type TaskNodeRepository,
+  type TaskNodeStatus,
   type TaskNodeType,
   type TaskRecord,
   type TaskRepository,
+  type TaskStatus,
   type WorkspaceSnapshotRecord,
 } from './storage/index.js';
 
@@ -240,6 +244,8 @@ export interface PersistRunningContextDeltaInput {
 export interface RecordApprovalOutcomeInput {
   sessionId: string;
   taskId: string;
+  /** Optional active turn node ID fence; when provided, requires `task.currentNodeId === turnNodeId`. */
+  turnNodeId?: string;
   approval: ApprovalToolTarget;
   decision: ApprovalDecision;
   reason?: string;
@@ -336,6 +342,15 @@ export type ReadySessionActiveSandboxResult =
 export type ReadySessionSnapshotResult =
   | { status: 'ready'; snapshot: WorkspaceSnapshotRecord | null }
   | { status: 'not_ready'; sessionStatus: SessionStatus | 'missing' };
+
+export interface TurnExecutionState {
+  sessionStatus: SessionStatus | 'missing';
+  activeTaskId: string | null;
+  taskStatus: TaskStatus | 'missing';
+  taskCurrentNodeId: string | null;
+  turnNodeStatus: TaskNodeStatus | 'missing';
+  turnNodeReason: string | null;
+}
 
 export interface DestroySessionResult {
   session: SessionRecord;
@@ -796,6 +811,65 @@ export class TaskCoordinator {
 
   public countActiveSandboxes(): Promise<number> {
     return this.sandboxes.countActive();
+  }
+
+  public getSession(sessionId: string): Promise<SessionRecord | null> {
+    return this.sessions.findById(sessionId);
+  }
+
+  /**
+   * Single-statement MVCC snapshot read (`LEFT JOIN`) of `(session, task, turnNode)` state
+   * so `TurnExecutor` can reconcile ambiguous commit errors against PostgreSQL without split snapshots.
+   */
+  public async getTurnExecutionState(
+    sessionId: string,
+    taskId: string,
+    turnNodeId: string
+  ): Promise<TurnExecutionState> {
+    const [row] = await this.db.client
+      .select({
+        sessionStatus: sessionsTable.status,
+        activeTaskId: sessionsTable.activeTaskId,
+        taskStatus: tasksTable.status,
+        taskCurrentNodeId: tasksTable.currentNodeId,
+        turnNodeStatus: taskNodesTable.status,
+        turnNodeReason: taskNodesTable.reason,
+      })
+      .from(sessionsTable)
+      .leftJoin(
+        tasksTable,
+        and(eq(tasksTable.id, taskId), eq(tasksTable.sessionId, sessionsTable.id))
+      )
+      .leftJoin(
+        taskNodesTable,
+        and(
+          eq(taskNodesTable.id, turnNodeId),
+          eq(taskNodesTable.taskId, taskId),
+          eq(taskNodesTable.sessionId, sessionsTable.id)
+        )
+      )
+      .where(eq(sessionsTable.id, sessionId))
+      .limit(1);
+
+    if (!row) {
+      return {
+        sessionStatus: 'missing',
+        activeTaskId: null,
+        taskStatus: 'missing',
+        taskCurrentNodeId: null,
+        turnNodeStatus: 'missing',
+        turnNodeReason: null,
+      };
+    }
+
+    return {
+      sessionStatus: row.sessionStatus,
+      activeTaskId: row.activeTaskId,
+      taskStatus: row.taskStatus ?? 'missing',
+      taskCurrentNodeId: row.taskCurrentNodeId ?? null,
+      turnNodeStatus: row.turnNodeStatus ?? 'missing',
+      turnNodeReason: row.turnNodeReason ?? null,
+    };
   }
 
   public findWorkspaceSnapshot(sessionId: string): Promise<WorkspaceSnapshotRecord | null> {
@@ -1541,11 +1615,16 @@ export class TaskCoordinator {
         );
       }
       const task = await this.tasks.findById(input.taskId, tx);
-      if (!task || task.sessionId !== input.sessionId || task.status !== 'RUNNING') {
+      if (
+        !task ||
+        task.sessionId !== input.sessionId ||
+        task.status !== 'RUNNING' ||
+        (input.turnNodeId !== undefined && task.currentNodeId !== input.turnNodeId)
+      ) {
         throw new TaskStateTransitionError(
           input.sessionId,
-          `Cannot record approval outcome: task "${input.taskId}" is not RUNNING in session "${input.sessionId}".`,
-          { taskId: input.taskId }
+          `Cannot record approval outcome: task "${input.taskId}" is not RUNNING${input.turnNodeId ? ` on turn node "${input.turnNodeId}"` : ''} in session "${input.sessionId}".`,
+          { taskId: input.taskId, nodeId: input.turnNodeId ?? null }
         );
       }
 
