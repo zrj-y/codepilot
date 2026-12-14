@@ -752,6 +752,7 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
 
     const destroyedRunning = await coordinator.destroySession('sess_run_del', 'Aborted', 1300);
     expect(destroyedRunning?.session.status).toBe('DESTROYED');
+    expect(destroyedRunning?.previousSandboxId).toBe('ctr_rd');
     expect(destroyedRunning?.cancelledTask?.status).toBe('CANCELLED');
     expect(destroyedRunning?.cancelledNodes.map((n) => n.id)).toEqual(['turn_rd']);
     expect((await taskNodes.findById('turn_rd'))?.status).toBe('CANCELLED');
@@ -767,5 +768,176 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
         now: 1400,
       })
     ).rejects.toThrow(TaskStateTransitionError);
+  });
+
+  it('enforces (active_task_id, current_node_id) ownership fencing on persistRunningContextDelta and atomically inserts resumeMessage on claimWaitingNode', async () => {
+    const { coordinator, contextEntries, messages } = await createTestHarness();
+    await coordinator.createSession({ id: 'sess_fence', now: 1000 });
+    await coordinator.markSessionReady('sess_fence', 'ctr_f', 1100);
+    await coordinator.startUserTurn({
+      sessionId: 'sess_fence',
+      taskId: 'task_f1',
+      turnNodeId: 'turn_f1',
+      messageId: 'msg_f1',
+      content: 'run',
+      now: 1200,
+    });
+
+    const piSm = PiSessionManager.inMemory('/workspace', { id: 'sess_fence' });
+    const e1 = piSm.appendMessage({ role: 'user', content: 'run', timestamp: 1200 });
+
+    // Valid active (taskId, turnNodeId) persists delta
+    const persisted = await coordinator.persistRunningContextDelta({
+      sessionId: 'sess_fence',
+      taskId: 'task_f1',
+      turnNodeId: 'turn_f1',
+      piDelta: { piSessionManager: piSm, committedEntryIds: [] },
+      now: 1250,
+    });
+    expect(persisted.map((r) => r.entryId)).toEqual([e1]);
+
+    // Wrong turnNodeId or wrong taskId is rejected before writing
+    const e2 = piSm.appendMessage({ role: 'user', content: 'stale write', timestamp: 1260 });
+    await expect(
+      coordinator.persistRunningContextDelta({
+        sessionId: 'sess_fence',
+        taskId: 'task_f1',
+        turnNodeId: 'stale_turn_node',
+        piDelta: { piSessionManager: piSm, committedEntryIds: [e1] },
+      })
+    ).rejects.toThrow(TaskStateTransitionError);
+    await expect(
+      coordinator.persistRunningContextDelta({
+        sessionId: 'sess_fence',
+        taskId: 'other_task',
+        turnNodeId: 'turn_f1',
+        piDelta: { piSessionManager: piSm, committedEntryIds: [e1] },
+      })
+    ).rejects.toThrow(TaskStateTransitionError);
+    expect((await contextEntries.listBySession('sess_fence')).map((r) => r.entryId)).toEqual([e1]);
+
+    // Transition to WAITING -> persistRunningContextDelta rejected for old turn_f1
+    await coordinator.commitTurnWaiting({
+      sessionId: 'sess_fence',
+      taskId: 'task_f1',
+      turnNodeId: 'turn_f1',
+      waitingNode: {
+        id: 'cb_f1',
+        type: 'CIRCUIT_BREAKER',
+        input: { consecutiveFailures: 5, maxConsecutiveFailures: 5, command: 'pytest', output: 'fail' },
+      },
+      now: 1300,
+    });
+    await expect(
+      coordinator.persistRunningContextDelta({
+        sessionId: 'sess_fence',
+        taskId: 'task_f1',
+        turnNodeId: 'turn_f1',
+        piDelta: { piSessionManager: piSm, committedEntryIds: [e1] },
+      })
+    ).rejects.toThrow(TaskStateTransitionError);
+
+    // Resume with atomic resumeMessage -> new turn_f2 owns fencing; old turn_f1 still rejected
+    const resumed = await coordinator.claimWaitingNode({
+      sessionId: 'sess_fence',
+      nodeId: 'cb_f1',
+      outcome: 'SUCCEEDED',
+      mode: 'resume',
+      nextTurnNodeId: 'turn_f2',
+      resumeMessage: {
+        id: 'msg_cb_resume',
+        role: 'user',
+        content: 'Resume with hint',
+      },
+      now: 1400,
+    });
+    expect(resumed.status).toBe('claimed');
+    if (resumed.status === 'claimed') {
+      expect(resumed.resumeMessage?.id).toBe('msg_cb_resume');
+      expect(resumed.resumeMessage?.parentId).toBe('msg_f1');
+    }
+    expect((await messages.findById('msg_cb_resume'))?.content).toBe('Resume with hint');
+
+    await expect(
+      coordinator.persistRunningContextDelta({
+        sessionId: 'sess_fence',
+        taskId: 'task_f1',
+        turnNodeId: 'turn_f1',
+        piDelta: { piSessionManager: piSm, committedEntryIds: [e1] },
+      })
+    ).rejects.toThrow(TaskStateTransitionError);
+
+    const persistedOnNewTurn = await coordinator.persistRunningContextDelta({
+      sessionId: 'sess_fence',
+      taskId: 'task_f1',
+      turnNodeId: 'turn_f2',
+      piDelta: { piSessionManager: piSm, committedEntryIds: [e1] },
+      now: 1450,
+    });
+    expect(persistedOnNewTurn.map((r) => r.entryId)).toEqual([e2]);
+  });
+
+  it('recovers orphaned RUNNING tasks atomically while leaving WAITING tasks untouched', async () => {
+    const { coordinator, sessions, tasks, taskNodes } = await createTestHarness();
+
+    // 1. Orphaned RUNNING task -> marked FAILED, RUNNING node FAILED, activeTaskId cleared
+    await coordinator.createSession({ id: 'sess_orph', now: 1000 });
+    await coordinator.markSessionReady('sess_orph', 'ctr_o', 1100);
+    await coordinator.startUserTurn({
+      sessionId: 'sess_orph',
+      taskId: 'task_o',
+      turnNodeId: 'turn_o',
+      messageId: 'msg_o',
+      content: 'crash mid-turn',
+      now: 1200,
+    });
+
+    const recovered = await coordinator.recoverOrphanedRunningTask(
+      'sess_orph',
+      'Worker crashed',
+      1500
+    );
+    expect(recovered).not.toBeNull();
+    expect(recovered!.task.status).toBe('FAILED');
+    expect(recovered!.task.errorMessage).toBe('Worker crashed');
+    expect(recovered!.failedNodes.map((n) => n.id)).toEqual(['turn_o']);
+    expect((await taskNodes.findById('turn_o'))?.status).toBe('FAILED');
+    expect((await sessions.findById('sess_orph'))?.activeTaskId).toBeNull();
+
+    // Calling again on now-idle session returns null
+    expect(await coordinator.recoverOrphanedRunningTask('sess_orph')).toBeNull();
+
+    // 2. WAITING task (pending human approval) is NEVER touched by recoverOrphanedRunningTask
+    await coordinator.startUserTurn({
+      sessionId: 'sess_orph',
+      taskId: 'task_wait',
+      turnNodeId: 'turn_w',
+      messageId: 'msg_w',
+      content: 'push branch',
+      now: 1600,
+    });
+    await coordinator.commitTurnWaiting({
+      sessionId: 'sess_orph',
+      taskId: 'task_wait',
+      turnNodeId: 'turn_w',
+      waitingNode: {
+        id: 'appr_w',
+        type: 'APPROVAL',
+        input: {
+          toolCallId: 'tc_w',
+          toolName: 'bash',
+          toolArgs: { command: 'git push' },
+          commandOrArgs: 'git push',
+          riskLevel: 'HIGH',
+          ruleId: 'bash_git_push',
+          reason: 'requires approval',
+        },
+      },
+      now: 1700,
+    });
+
+    expect(await coordinator.recoverOrphanedRunningTask('sess_orph')).toBeNull();
+    expect((await tasks.findById('task_wait'))?.status).toBe('WAITING');
+    expect((await sessions.findById('sess_orph'))?.activeTaskId).toBe('task_wait');
   });
 });

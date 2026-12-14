@@ -200,6 +200,8 @@ export interface ClaimWaitingNodeInput {
   mode: 'resume' | 'cancel';
   nextTurnNodeId?: string;
   nextTurnInput?: Record<string, unknown>;
+  /** Optional visible message inserted atomically inside the resume transaction. */
+  resumeMessage?: TurnMessageInput;
   now?: number;
 }
 
@@ -209,6 +211,7 @@ export type ClaimWaitingNodeResult =
       resolvedNode: TaskNodeRecord;
       task: TaskRecord;
       nextTurnNode: TaskNodeRecord;
+      resumeMessage: MessageRecord | null;
     }
   | {
       status: 'cancelled';
@@ -219,6 +222,14 @@ export type ClaimWaitingNodeResult =
   | { status: 'not_found' }
   | { status: 'already_resolved'; record: TaskNodeRecord }
   | { status: 'not_waiting'; record: TaskNodeRecord };
+
+export interface PersistRunningContextDeltaInput {
+  sessionId: string;
+  taskId: string;
+  turnNodeId: string;
+  piDelta: PiDeltaEntriesInput;
+  now?: number;
+}
 
 export interface RecordApprovalOutcomeInput {
   sessionId: string;
@@ -242,8 +253,15 @@ export interface RecordApprovalOutcomeResult {
 
 export interface DestroySessionResult {
   session: SessionRecord;
+  previousSandboxId: string | null;
   cancelledTask: TaskRecord | null;
   cancelledNodes: TaskNodeRecord[];
+}
+
+export interface RecoverOrphanedTaskResult {
+  session: SessionRecord;
+  task: TaskRecord;
+  failedNodes: TaskNodeRecord[];
 }
 
 function generateId(prefix: string): string {
@@ -475,6 +493,7 @@ export class TaskCoordinator {
       if (!session || session.status === 'DESTROYED') {
         return null;
       }
+      const previousSandboxId = session.sandboxId;
 
       const destroyedSession = await this.sessions.markDestroyed(sessionId, ts, tx);
       if (!destroyedSession) {
@@ -516,6 +535,7 @@ export class TaskCoordinator {
 
       return {
         session: destroyedSession,
+        previousSandboxId,
         cancelledTask,
         cancelledNodes,
       };
@@ -974,6 +994,10 @@ export class TaskCoordinator {
         );
       }
 
+      const resumeMessage = input.resumeMessage
+        ? await this.insertMessageStrict(input.sessionId, input.resumeMessage, ts, tx)
+        : null;
+
       await this.sessions.touchUpdatedAt(input.sessionId, ts, tx);
 
       return {
@@ -981,6 +1005,116 @@ export class TaskCoordinator {
         resolvedNode: node,
         task: updatedTask,
         nextTurnNode,
+        resumeMessage,
+      };
+    });
+  }
+
+  /**
+   * Atomically persists intermediate Pi context delta entries for an actively running turn.
+   * Enforces PostgreSQL-level ownership fencing under `withLockedSession`:
+   * rejects writes if the session is destroyed or `(active_task_id, current_node_id)` no longer
+   * matches `(taskId, turnNodeId)` (e.g. split-brain after Redis lock loss or concurrent destroy).
+   */
+  public async persistRunningContextDelta(
+    input: PersistRunningContextDeltaInput
+  ): Promise<SessionContextEntryRecord[]> {
+    const ts = input.now ?? Date.now();
+
+    return this.withLockedSession(input.sessionId, async (tx, session) => {
+      if (!session || session.status === 'DESTROYED' || session.activeTaskId !== input.taskId) {
+        throw new TaskStateTransitionError(
+          input.sessionId,
+          `Cannot persist context delta for task "${input.taskId}": session "${input.sessionId}" is missing, destroyed, or bound to a different task.`,
+          { taskId: input.taskId, nodeId: input.turnNodeId }
+        );
+      }
+
+      const task = await this.tasks.findById(input.taskId, tx);
+      if (
+        !task ||
+        task.sessionId !== input.sessionId ||
+        task.status !== 'RUNNING' ||
+        task.currentNodeId !== input.turnNodeId
+      ) {
+        throw new TaskStateTransitionError(
+          input.sessionId,
+          `Cannot persist context delta: task "${input.taskId}" is not RUNNING on turn node "${input.turnNodeId}" in session "${input.sessionId}".`,
+          { taskId: input.taskId, nodeId: input.turnNodeId }
+        );
+      }
+
+      const persisted = await this.contextManager.persistDeltaEntries(
+        input.sessionId,
+        input.piDelta.piSessionManager,
+        input.piDelta.committedEntryIds,
+        tx
+      );
+      if (persisted.length > 0) {
+        await this.sessions.touchUpdatedAt(input.sessionId, ts, tx);
+      }
+      return persisted;
+    });
+  }
+
+  /**
+   * Atomically recovers an orphaned `RUNNING` task (e.g. left behind when a backend replica
+   * crashed with OOM/SIGKILL and its Redis session lock subsequently expired).
+   *
+   * Callers MUST hold the exclusive per-session Redis lock before calling this method.
+   * Never touches `WAITING` tasks (pending human approval or circuit breaker) or non-`READY` sessions.
+   */
+  public async recoverOrphanedRunningTask(
+    sessionId: string,
+    reason = 'Recovered orphaned RUNNING task after worker crash or lock expiration.',
+    now?: number
+  ): Promise<RecoverOrphanedTaskResult | null> {
+    const ts = now ?? Date.now();
+
+    return this.withLockedSession(sessionId, async (tx, session) => {
+      if (!session || session.status !== 'READY' || !session.activeTaskId) {
+        return null;
+      }
+
+      const task = await this.tasks.findById(session.activeTaskId, tx);
+      if (!task || task.sessionId !== sessionId || task.status !== 'RUNNING') {
+        return null;
+      }
+
+      const failedNodes: TaskNodeRecord[] = [];
+      const nodes = await this.taskNodes.listByTask(task.id, tx);
+      for (const node of nodes) {
+        if (node.status === 'RUNNING') {
+          const stopped = await this.taskNodes.completeRunning(
+            node.id,
+            'FAILED',
+            { reason, resolvedAt: ts },
+            tx
+          );
+          if (stopped) {
+            failedNodes.push(stopped);
+          }
+        }
+      }
+
+      const failedTask = await this.tasks.markFailed(task.id, reason, ts, tx);
+      if (!failedTask) {
+        return null;
+      }
+
+      const releasedSession = await this.sessions.releaseActiveTask(sessionId, task.id, ts, tx);
+      if (!releasedSession) {
+        throw new TaskStateTransitionError(
+          sessionId,
+          `Cannot release orphaned active task "${task.id}" on session "${sessionId}".`,
+          { taskId: task.id }
+        );
+      }
+
+      return {
+        session: releasedSession,
+        task: failedTask,
+        failedNodes,
       };
     });
   }

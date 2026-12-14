@@ -468,4 +468,96 @@ describe('HardenedDockerSandbox', () => {
     await expect(idleSandbox.attach('ctr_running')).rejects.toThrow(/destroyed sandbox/);
     vi.useRealTimers();
   });
+
+  it('suppresses terminal chunks during listFiles, supports AbortSignal in exec, and pauses/resumes idle timer with ref-counting', async () => {
+    vi.useFakeTimers();
+
+    const emittedChunks: string[] = [];
+    let holdExecStream = false;
+    const containerExec = vi.fn().mockImplementation(async (opts: { Cmd: string[] }) => ({
+      start: async () => {
+        const stream = new PassThrough();
+        if (!holdExecStream) {
+          queueMicrotask(() => {
+            const cmd = opts.Cmd[opts.Cmd.length - 1] ?? '';
+            stream.write(cmd.includes('os.walk') ? JSON.stringify([{ path: 'a.ts', size: 3 }]) : 'hello');
+            stream.end();
+          });
+        }
+        return stream;
+      },
+      inspect: async () => ({ ExitCode: 0 }),
+    }));
+
+    const stopMock = vi.fn().mockResolvedValue(undefined);
+    const removeMock = vi.fn().mockResolvedValue(undefined);
+    const mockDocker = {
+      createContainer: vi.fn().mockResolvedValue({
+        id: 'ctr_ctrl',
+        start: vi.fn().mockResolvedValue(undefined),
+        exec: containerExec,
+        stop: stopMock,
+        remove: removeMock,
+      }),
+      modem: {
+        demuxStream: (src: Readable, out: PassThrough) => {
+          src.pipe(out, { end: false });
+        },
+      },
+    } as unknown as Docker;
+
+    const onIdleDestroy = vi.fn();
+    const sandbox = new HardenedDockerSandbox({
+      sessionId: 'sess_ctrl',
+      runtime: 'runc',
+      docker: mockDocker,
+      idleTimeoutMs: 5000,
+      onTerminalChunk: (ev) => emittedChunks.push(ev.chunk),
+      onIdleDestroy,
+    });
+
+    await sandbox.start();
+
+    // 1. listFiles suppresses onTerminalChunk while normal exec still emits it
+    const listed = await sandbox.listFiles();
+    expect(listed).toEqual([{ path: 'a.ts', size: 3 }]);
+    expect(emittedChunks).toEqual([]);
+
+    const normalRes = await sandbox.exec('echo hello');
+    expect(normalRes.stdout).toBe('hello');
+    expect(emittedChunks).toEqual(['hello']);
+
+    // 2. pauseIdleTimer (ref-counted) prevents idle destroy until all pauses resume
+    sandbox.pauseIdleTimer();
+    sandbox.pauseIdleTimer();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(sandbox.isDestroyed).toBe(false);
+    expect(onIdleDestroy).not.toHaveBeenCalled();
+
+    sandbox.resumeIdleTimer(); // still 1 pause active
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(sandbox.isDestroyed).toBe(false);
+
+    // 3. exec aborts cleanly when AbortSignal fires
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(sandbox.exec('echo skip', { signal: preAborted.signal })).rejects.toThrow(
+      /aborted/i
+    );
+
+    holdExecStream = true;
+    const liveAc = new AbortController();
+    const pendingExec = sandbox.exec('sleep 60', { signal: liveAc.signal });
+    await Promise.resolve();
+    liveAc.abort();
+    await expect(pendingExec).rejects.toThrow(/aborted/i);
+
+    // Final resume re-arms the idle timer
+    sandbox.resumeIdleTimer();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(sandbox.isDestroyed).toBe(true);
+    expect(onIdleDestroy).toHaveBeenCalledWith('ctr_ctrl');
+
+    vi.useRealTimers();
+  });
 });

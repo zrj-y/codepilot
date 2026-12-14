@@ -53,6 +53,8 @@ export interface SandboxLike {
     options?: {
       cwd?: string;
       timeoutMs?: number;
+      signal?: AbortSignal;
+      emitTerminalChunks?: boolean;
       onChunk?: (event: TerminalChunkEvent) => void;
     }
   ): Promise<ExecResult>;
@@ -282,6 +284,7 @@ export function createSandboxExtension(options: SandboxExtensionOptions) {
       const res = await sandbox.exec(command, {
         cwd: WORKSPACE_ROOT,
         timeoutMs: effectiveTimeoutMs,
+        signal,
         onChunk: ({ chunk }) => onData(Buffer.from(chunk, 'utf8')),
       });
 

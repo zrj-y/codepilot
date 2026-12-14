@@ -1,0 +1,1189 @@
+import { PGlite } from '@electric-sql/pglite';
+import { drizzle } from 'drizzle-orm/pglite';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createPiAgentRunner, type PiStreamFn } from './pi-agent-runner.js';
+import type {
+  ExecResult,
+  HardenedDockerSandbox,
+  TerminalChunkEvent,
+} from './sandbox/docker-sandbox.js';
+import {
+  ApprovalConflictError,
+  ApprovalNotFoundError,
+  CodePilotSessionManager,
+  SessionBusyError,
+  SessionNotFoundError,
+  SessionStateError,
+  TaskNodeNotFoundError,
+  type SandboxFactory,
+} from './session-manager.js';
+import {
+  Database,
+  EventCacheStore,
+  RedisConnection,
+  SessionLockManager,
+  schema,
+  type RedisCommandClientLike,
+  type RedisSubscriberClientLike,
+  type SseEventEnvelope,
+} from './storage/index.js';
+
+const openPgliteInstances: PGlite[] = [];
+
+interface KvEntry {
+  value: string;
+  expiresAt: number | null;
+}
+
+function createInProcessRedisBus(): {
+  cmdClient: RedisCommandClientLike;
+  subClient: RedisSubscriberClientLike;
+} {
+  const kv = new Map<string, KvEntry>();
+  const streams = new Map<string, [string, string[]][]>();
+  const subscribedChannels = new Set<string>();
+  const messageListeners = new Set<(channel: string, message: string) => void>();
+  let streamSeq = 0;
+
+  const getValidKv = (key: string): KvEntry | undefined => {
+    const entry = kv.get(key);
+    if (!entry) return undefined;
+    if (entry.expiresAt !== null && entry.expiresAt <= Date.now()) {
+      kv.delete(key);
+      return undefined;
+    }
+    return entry;
+  };
+
+  const cmdClient: RedisCommandClientLike = {
+    status: 'ready',
+    ping: vi.fn(async () => 'PONG'),
+    incr: vi.fn(async (key: string) => {
+      const existing = getValidKv(key);
+      const next = Number(existing?.value ?? '0') + 1;
+      kv.set(key, { value: String(next), expiresAt: existing?.expiresAt ?? null });
+      return next;
+    }),
+    xadd: vi.fn(async (key: string, ...args: string[]) => {
+      let maxLen: number | null = null;
+      let idx = 0;
+      if (args[idx] === 'MAXLEN') {
+        idx += 1;
+        if (args[idx] === '~' || args[idx] === '=') idx += 1;
+        maxLen = Number(args[idx]);
+        idx += 1;
+      }
+      if (args[idx] === '*') idx += 1;
+      const fields = args.slice(idx);
+      streamSeq += 1;
+      const entryId = `${Date.now()}-${streamSeq}`;
+      const list = streams.get(key) ?? [];
+      list.push([entryId, fields]);
+      if (maxLen !== null && list.length > maxLen) {
+        list.splice(0, list.length - maxLen);
+      }
+      streams.set(key, list);
+      return entryId;
+    }),
+    xrange: vi.fn(async (key: string) => [...(streams.get(key) ?? [])]),
+    publish: vi.fn(async (channel: string, message: string) => {
+      if (!subscribedChannels.has(channel)) return 0;
+      for (const listener of [...messageListeners]) {
+        listener(channel, message);
+      }
+      return 1;
+    }),
+    expire: vi.fn(async () => 1),
+    get: vi.fn(async (key: string) => getValidKv(key)?.value ?? null),
+    set: vi.fn(async (key: string, value: string, _px: 'PX', ttlMs: number, _nx: 'NX') => {
+      if (getValidKv(key)) return null;
+      kv.set(key, { value, expiresAt: Date.now() + ttlMs });
+      return 'OK';
+    }),
+    evalsha: vi.fn(async () => {
+      throw new Error('NOSCRIPT No matching script. Please use EVAL.');
+    }),
+    call: vi.fn(async (command: string, ...args: unknown[]) => {
+      if (command.toLowerCase() !== 'eval') {
+        throw new Error(`Unsupported mock Redis call command: ${command}`);
+      }
+      const [scriptRaw, numKeysRaw, ...rest] = args;
+      const script = String(scriptRaw);
+      const numKeys = Number(numKeysRaw);
+      const key = String(rest[0]);
+      const scriptArgs = rest.slice(numKeys).map(String);
+
+      if (script.includes('PTTL')) {
+        const [expectedValue, minTtlStr, newTtlStr] = scriptArgs;
+        const entry = getValidKv(key);
+        if (!entry) return [-1, -2];
+        const currentTtl =
+          entry.expiresAt === null ? 999_999 : Math.max(0, entry.expiresAt - Date.now());
+        if (currentTtl < Number(minTtlStr)) return [0, currentTtl];
+        if (entry.value === expectedValue) {
+          kv.set(key, { value: entry.value, expiresAt: Date.now() + Number(newTtlStr) });
+          return [1, currentTtl];
+        }
+        return [-1, currentTtl];
+      }
+
+      if (script.includes('PEXPIRE') || script.includes('pexpire')) {
+        const [expectedToken, ttlMsArg] = scriptArgs;
+        const existing = getValidKv(key);
+        if (!existing || existing.value !== expectedToken) return 0;
+        kv.set(key, { value: existing.value, expiresAt: Date.now() + Number(ttlMsArg) });
+        return 1;
+      }
+
+      const [expectedToken] = scriptArgs;
+      const existing = getValidKv(key);
+      if (existing && existing.value === expectedToken) {
+        kv.delete(key);
+        return 1;
+      }
+      return 0;
+    }),
+    del: vi.fn(async (...keys: string[]) => {
+      let removed = 0;
+      for (const k of keys) {
+        if (kv.delete(k)) removed += 1;
+        if (streams.delete(k)) removed += 1;
+      }
+      return removed;
+    }),
+    quit: vi.fn(async () => 'OK'),
+  };
+
+  const subClient: RedisSubscriberClientLike = {
+    ping: vi.fn(async () => 'PONG'),
+    subscribe: vi.fn(async (...channels: string[]) => {
+      for (const ch of channels) subscribedChannels.add(ch);
+      return subscribedChannels.size;
+    }),
+    unsubscribe: vi.fn(async (...channels: string[]) => {
+      for (const ch of channels) subscribedChannels.delete(ch);
+      return subscribedChannels.size;
+    }),
+    on: vi.fn((_event: 'message', listener: (channel: string, message: string) => void) => {
+      messageListeners.add(listener);
+    }),
+    off: vi.fn((_event: 'message', listener: (channel: string, message: string) => void) => {
+      messageListeners.delete(listener);
+    }),
+    quit: vi.fn(async () => 'OK'),
+  };
+
+  return { cmdClient, subClient };
+}
+
+interface FakeContainerRecord {
+  id: string;
+  sessionId: string;
+  running: boolean;
+  files: Map<string, string>;
+}
+
+class FakeSandboxCluster {
+  public readonly containers = new Map<string, FakeContainerRecord>();
+  public readonly executedCommands: Array<{ containerId: string; command: string }> = [];
+  public nextCounter = 1;
+  private execHandler?: (command: string, container: FakeContainerRecord) => Promise<ExecResult>;
+
+  public setExecHandler(
+    fn: (command: string, container: FakeContainerRecord) => Promise<ExecResult>
+  ): void {
+    this.execHandler = fn;
+  }
+
+  public createFactory(): SandboxFactory {
+    const cluster = this;
+    return (opts) => {
+      let boundId: string | null = null;
+      let destroyed = false;
+
+      const getContainer = (): FakeContainerRecord => {
+        if (destroyed || !boundId) {
+          throw new Error('Sandbox container not running');
+        }
+        const rec = cluster.containers.get(boundId);
+        if (!rec || !rec.running) {
+          throw new Error('Sandbox container not running');
+        }
+        return rec;
+      };
+
+      const sandbox = {
+        sessionId: opts.sessionId,
+        image: 'codepilot-sandbox:test',
+        runtime: 'runc',
+        commandTimeoutMs: 30_000,
+        idleTimeoutMs: 0,
+        get id() {
+          return boundId;
+        },
+        get isDestroyed() {
+          return destroyed;
+        },
+        async start(initialFiles?: Record<string, string>) {
+          if (destroyed) throw new Error('Cannot start destroyed sandbox');
+          const id = `ctr_${cluster.nextCounter++}`;
+          const files = new Map<string, string>();
+          if (initialFiles) {
+            for (const [k, v] of Object.entries(initialFiles)) {
+              const norm = k.startsWith('/workspace/') ? k : `/workspace/${k.replace(/^\/+/, '')}`;
+              files.set(norm, v);
+            }
+          }
+          cluster.containers.set(id, { id, sessionId: opts.sessionId, running: true, files });
+          boundId = id;
+          return id;
+        },
+        detach() {
+          boundId = null;
+        },
+        async attach(containerId: string) {
+          const rec = cluster.containers.get(containerId);
+          if (!rec || !rec.running || rec.sessionId !== opts.sessionId) {
+            return false;
+          }
+          boundId = containerId;
+          return true;
+        },
+        async writeFiles(files: Record<string, string | Buffer>) {
+          const rec = getContainer();
+          for (const [k, v] of Object.entries(files)) {
+            const norm = k.startsWith('/workspace/') ? k : `/workspace/${k.replace(/^\/+/, '')}`;
+            rec.files.set(norm, typeof v === 'string' ? v : v.toString('utf8'));
+          }
+        },
+        async writeFile(filePath: string, content: string) {
+          const rec = getContainer();
+          const norm = filePath.startsWith('/workspace/')
+            ? filePath
+            : `/workspace/${filePath.replace(/^\/+/, '')}`;
+          rec.files.set(norm, content);
+        },
+        async readFileOrNull(filePath: string) {
+          const rec = getContainer();
+          const norm = filePath.startsWith('/workspace/')
+            ? filePath
+            : `/workspace/${filePath.replace(/^\/+/, '')}`;
+          return rec.files.has(norm) ? (rec.files.get(norm) ?? null) : null;
+        },
+        async readFile(filePath: string) {
+          const content = await sandbox.readFileOrNull(filePath);
+          if (content === null) throw new Error(`Not found: ${filePath}`);
+          return content;
+        },
+        async exportWorkspaceSnapshot() {
+          const rec = getContainer();
+          const obj = Object.fromEntries(rec.files.entries());
+          return Buffer.from(JSON.stringify(obj), 'utf8');
+        },
+        async restoreWorkspaceSnapshot(tarBuffer: Buffer) {
+          const rec = getContainer();
+          const obj = JSON.parse(tarBuffer.toString('utf8')) as Record<string, string>;
+          rec.files.clear();
+          for (const [k, v] of Object.entries(obj)) {
+            rec.files.set(k, v);
+          }
+        },
+        async exec(
+          command: string,
+          execOpts?: { onChunk?: (event: TerminalChunkEvent) => void }
+        ): Promise<ExecResult> {
+          const rec = getContainer();
+          cluster.executedCommands.push({ containerId: rec.id, command });
+          if (cluster.execHandler) {
+            const res = await cluster.execHandler(command, rec);
+            if (res.stdout) {
+              opts.onTerminalChunk({ stream: 'stdout', chunk: res.stdout });
+              execOpts?.onChunk?.({ stream: 'stdout', chunk: res.stdout });
+            }
+            return res;
+          }
+          const out = `ran: ${command}\n`;
+          opts.onTerminalChunk({ stream: 'stdout', chunk: out });
+          execOpts?.onChunk?.({ stream: 'stdout', chunk: out });
+          return { exitCode: 0, stdout: out, stderr: '', timedOut: false, durationMs: 5 };
+        },
+        async listFiles() {
+          const rec = getContainer();
+          return Array.from(rec.files.entries()).map(([absPath, content]) => ({
+            path: absPath.replace(/^\/workspace\//, ''),
+            size: Buffer.byteLength(content, 'utf8'),
+          }));
+        },
+        async destroy() {
+          if (destroyed) return;
+          destroyed = true;
+          if (boundId) {
+            const rec = cluster.containers.get(boundId);
+            if (rec) {
+              rec.running = false;
+            }
+          }
+        },
+      };
+
+      return sandbox as unknown as HardenedDockerSandbox;
+    };
+  }
+}
+
+async function createInfra() {
+  const pglite = new PGlite();
+  openPgliteInstances.push(pglite);
+  const drizzleDb = drizzle(pglite, { schema });
+  const db = new Database({ drizzleDb });
+  await db.init();
+
+  const bus = createInProcessRedisBus();
+  const redis = new RedisConnection({
+    redisClient: bus.cmdClient,
+    subscriberClient: bus.subClient,
+    keyPrefix: 'test-cp',
+  });
+  await redis.init();
+
+  const lockManager = new SessionLockManager(redis);
+  const eventCache = new EventCacheStore(redis);
+
+  return { db, redis, lockManager, eventCache };
+}
+
+function makeAssistantStream(
+  model: { api: string; provider: string; id: string },
+  spec: {
+    text?: string;
+    toolCalls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
+  }
+) {
+  const content: Array<Record<string, unknown>> = [];
+  if (spec.text) content.push({ type: 'text', text: spec.text });
+  if (spec.toolCalls) {
+    for (const tc of spec.toolCalls) {
+      content.push({ type: 'toolCall', id: tc.id, name: tc.name, arguments: tc.arguments });
+    }
+  }
+  const stopReason = spec.toolCalls && spec.toolCalls.length > 0 ? 'toolUse' : 'stop';
+  const finalMessage = {
+    role: 'assistant' as const,
+    content,
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    usage: {
+      input: 10,
+      output: 5,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 15,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason,
+    timestamp: Date.now(),
+  };
+
+  const events: Array<Record<string, unknown>> = [{ type: 'start', partial: { ...finalMessage, content: [] } }];
+  if (spec.text) {
+    events.push({
+      type: 'text_delta',
+      contentIndex: 0,
+      delta: spec.text,
+      partial: { ...finalMessage },
+    });
+  }
+  events.push({ type: 'done', reason: stopReason, message: finalMessage });
+
+  return {
+    async *[Symbol.asyncIterator]() {
+      for (const ev of events) yield ev;
+    },
+    async result() {
+      return finalMessage;
+    },
+  };
+}
+
+describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
+  afterEach(async () => {
+    while (openPgliteInstances.length > 0) {
+      const instance = openPgliteInstances.pop();
+      if (instance) {
+        await instance.close();
+      }
+    }
+  });
+
+  it('creates sessions, streams events with Last-Event-ID catch-up, lists files, and rejects concurrent sendMessage', async () => {
+    const { db, lockManager, eventCache } = await createInfra();
+    const cluster = new FakeSandboxCluster();
+    let sandboxGauge = 0;
+
+    let releaseTurn!: () => void;
+    const turnBlocker = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+
+    const manager = new CodePilotSessionManager({
+      db,
+      lockManager,
+      eventCache,
+      sandboxFactory: cluster.createFactory(),
+      metrics: {
+        onSandboxCountChange: (delta) => {
+          sandboxGauge += delta;
+        },
+      },
+      agentRunner: async (ctx) => {
+        await ctx.onEvent('thought_delta', { delta: 'Planning...' });
+        await ctx.sandbox.writeFile('hello.txt', 'updated');
+        await turnBlocker;
+        await ctx.onEvent('text_delta', { delta: 'Done!' });
+        return { outcome: 'completed', assistantText: 'Done!' };
+      },
+    });
+
+    const created = await manager.createSession({ files: { 'hello.txt': 'initial' } });
+    expect(created.status).toBe('READY');
+    expect(sandboxGauge).toBe(1);
+
+    // Reject empty prompt
+    await expect(manager.sendMessage(created.sessionId, '   ')).rejects.toThrow(SessionStateError);
+
+    const accepted = await manager.sendMessage(created.sessionId, 'Update hello.txt');
+    expect(accepted.accepted).toBe(true);
+
+    // Concurrent sendMessage while locked rejects immediately with 409 SessionBusyError
+    await expect(manager.sendMessage(created.sessionId, 'Second prompt')).rejects.toThrow(
+      SessionBusyError
+    );
+
+    const streamed: SseEventEnvelope[] = [];
+    const unsubscribe = await manager.subscribeEvents(created.sessionId, 0, (ev) => {
+      streamed.push(ev);
+    });
+
+    releaseTurn();
+    await manager.waitForBackgroundRuns();
+    await unsubscribe();
+
+    expect(streamed.map((e) => e.type)).toEqual(['thought_delta', 'text_delta', 'done']);
+    expect((await manager.getSession(created.sessionId))?.activeTaskId).toBeNull();
+    expect((await manager.listMessages(created.sessionId)).map((m) => m.role)).toEqual([
+      'user',
+      'assistant',
+    ]);
+
+    const filesRes = await manager.getSessionFiles(created.sessionId);
+    expect(filesRes.files).toEqual([
+      { path: 'hello.txt', size: Buffer.byteLength('updated', 'utf8'), content: 'updated' },
+    ]);
+
+    await manager.shutdown({ destroySandboxes: true });
+    expect(sandboxGauge).toBe(0);
+  });
+
+  it('pauses on high-risk approval, recovers workspace snapshot on a second stateless replica after container GC, executes approved tool deterministically, and completes', async () => {
+    const { db, lockManager, eventCache } = await createInfra();
+    const cluster = new FakeSandboxCluster();
+
+    // Turn 1 (Replica A): real Pi SDK calls write (safe) + bash("git push") (high-risk)
+    const replicaAStream = ((model: any) =>
+      makeAssistantStream(model, {
+        text: 'Writing release note and pushing.',
+        toolCalls: [
+          { id: 'tc_write', name: 'write', arguments: { path: 'RELEASE.md', content: 'v1.0\n' } },
+          { id: 'tc_push', name: 'bash', arguments: { command: 'git push origin main' } },
+        ],
+      })) as unknown as PiStreamFn;
+
+    const replicaA = new CodePilotSessionManager({
+      db,
+      lockManager,
+      eventCache,
+      sandboxFactory: cluster.createFactory(),
+      agentRunner: createPiAgentRunner({
+        llmBaseUrl: 'http://127.0.0.1:19999/v1',
+        llmApiKey: 'test-key',
+        llmModel: 'mock-model',
+        generateApprovalId: () => 'appr_push_1',
+        streamFn: replicaAStream,
+      }),
+    });
+
+    const { sessionId, sandboxId: originalContainerId } = await replicaA.createSession({
+      files: { 'README.md': '# app\n' },
+    });
+
+    const eventsA: SseEventEnvelope[] = [];
+    const unsubA = await replicaA.subscribeEvents(sessionId, 0, (ev) => {
+      eventsA.push(ev);
+    });
+
+    await replicaA.sendMessage(sessionId, 'Prepare release and push');
+    await replicaA.waitForBackgroundRuns();
+    await unsubA();
+
+    // Verify atomic WAITING state persisted in PG and approval_required emitted
+    const pendingApprovals = await replicaA.listPendingApprovals(sessionId);
+    expect(pendingApprovals).toHaveLength(1);
+    expect(pendingApprovals[0].id).toBe('appr_push_1');
+    expect(eventsA.some((e) => e.type === 'approval_required')).toBe(true);
+    expect(
+      eventsA.some((e) => e.type === 'done' && e.payload.status === 'WAITING_APPROVAL')
+    ).toBe(true);
+
+    // While WAITING_APPROVAL, new sendMessage must be rejected
+    await expect(replicaA.sendMessage(sessionId, 'interrupt')).rejects.toThrow(SessionBusyError);
+
+    // Simulate 15-min idle timeout destroying the original container + Replica A shutting down (detaching)
+    cluster.containers.get(originalContainerId)!.running = false;
+    await replicaA.shutdown({ destroySandboxes: false });
+
+    // Turn 2 (Replica B): completely fresh stateless replica resumes approval
+    let observedResumedMessages: unknown[] = [];
+    const replicaBStream = ((model: any, context: { messages: unknown[] }) => {
+      observedResumedMessages = context.messages;
+      return makeAssistantStream(model, {
+        text: 'Push succeeded and RELEASE.md is up to date.',
+      });
+    }) as unknown as PiStreamFn;
+
+    const replicaB = new CodePilotSessionManager({
+      db,
+      lockManager,
+      eventCache,
+      sandboxFactory: cluster.createFactory(),
+      agentRunner: createPiAgentRunner({
+        llmBaseUrl: 'http://127.0.0.1:19999/v1',
+        llmApiKey: 'test-key',
+        llmModel: 'mock-model',
+        streamFn: replicaBStream,
+      }),
+    });
+
+    // Concurrent approval race on Replica B: one succeeds, second fails with 409
+    const raceResults = await Promise.allSettled([
+      replicaB.resolveApproval(sessionId, 'appr_push_1', 'APPROVE', 'Ship it'),
+      replicaB.resolveApproval(sessionId, 'appr_push_1', 'REJECT', 'Hold on'),
+    ]);
+
+    const fulfilled = raceResults.filter((r) => r.status === 'fulfilled');
+    const rejected = raceResults.filter((r) => r.status === 'rejected');
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+
+    await replicaB.waitForBackgroundRuns();
+
+    // Fresh container was spun up & snapshot restored RELEASE.md from PG BYTEA
+    const refreshedSession = await replicaB.getSession(sessionId);
+    expect(refreshedSession?.activeTaskId).toBeNull();
+    expect(refreshedSession?.sandboxId).not.toBe(originalContainerId);
+    expect(refreshedSession?.sandboxId).toBeTruthy();
+
+    const filesAfter = await replicaB.getSessionFiles(sessionId);
+    expect(filesAfter.files.find((f) => f.path === 'RELEASE.md')?.content).toBe('v1.0\n');
+
+    // Exact approved command executed once inside the recovered container
+    expect(
+      cluster.executedCommands.filter((c) => c.command === 'git push origin main')
+    ).toHaveLength(1);
+
+    // Resumed LLM call saw paired toolResult (isError=false, no WAITING_APPROVAL placeholder!)
+    const toolResults = observedResumedMessages.filter(
+      (m) => (m as { role?: string }).role === 'toolResult'
+    ) as Array<{ toolCallId: string; isError: boolean; content: Array<{ text?: string }> }>;
+    const pushResult = toolResults.find((m) => m.toolCallId === 'tc_push');
+    expect(pushResult).toBeDefined();
+    expect(pushResult?.isError).toBe(false);
+    expect(pushResult?.content[0]?.text).toContain('git push origin main');
+
+    // Re-submitting an already resolved approval throws ApprovalConflictError (409)
+    await expect(
+      replicaB.resolveApproval(sessionId, 'appr_push_1', 'APPROVE')
+    ).rejects.toThrow(ApprovalConflictError);
+
+    await replicaB.shutdown();
+  });
+
+  it('handles approval REJECT without executing the high-risk command', async () => {
+    const { db, lockManager, eventCache } = await createInfra();
+    const cluster = new FakeSandboxCluster();
+
+    let callIndex = 0;
+    const streamFn = ((model: any) => {
+      callIndex += 1;
+      if (callIndex === 1) {
+        return makeAssistantStream(model, {
+          toolCalls: [{ id: 'tc_rm', name: 'bash', arguments: { command: 'rm -rf /workspace/src' } }],
+        });
+      }
+      return makeAssistantStream(model, {
+        text: 'Understood, skipping deletion.',
+      });
+    }) as unknown as PiStreamFn;
+
+    const manager = new CodePilotSessionManager({
+      db,
+      lockManager,
+      eventCache,
+      sandboxFactory: cluster.createFactory(),
+      agentRunner: createPiAgentRunner({
+        llmBaseUrl: 'http://127.0.0.1:19999/v1',
+        llmApiKey: 'test-key',
+        llmModel: 'mock-model',
+        generateApprovalId: () => 'appr_rm_1',
+        streamFn,
+      }),
+    });
+
+    const { sessionId } = await manager.createSession({ files: { 'src/a.ts': 'keep' } });
+    await manager.sendMessage(sessionId, 'Clean up src');
+    await manager.waitForBackgroundRuns();
+
+    const res = await manager.resolveApproval(sessionId, 'appr_rm_1', 'REJECT', 'Keep src/');
+    expect(res.status).toBe('RUNNING');
+    await manager.waitForBackgroundRuns();
+
+    expect(cluster.executedCommands).toHaveLength(0);
+    expect((await manager.getSession(sessionId))?.activeTaskId).toBeNull();
+    const tasks = await manager.listTasks(sessionId);
+    expect(tasks[0]?.status).toBe('COMPLETED');
+    await manager.shutdown();
+  });
+
+  it('handles circuit breaker pause, ABORT cancellation, and RESUME continuation', async () => {
+    const { db, lockManager, eventCache } = await createInfra();
+    const cluster = new FakeSandboxCluster();
+
+    let runCount = 0;
+    const manager = new CodePilotSessionManager({
+      db,
+      lockManager,
+      eventCache,
+      sandboxFactory: cluster.createFactory(),
+      agentRunner: async () => {
+        runCount += 1;
+        if (runCount === 1 || runCount === 2) {
+          return {
+            outcome: 'circuit_breaker',
+            assistantText: '',
+            circuitBreakerEvent: {
+              consecutiveFailures: 5,
+              maxConsecutiveFailures: 5,
+              command: 'pytest -q',
+              output: 'AssertionError',
+            },
+          };
+        }
+        return { outcome: 'completed', assistantText: 'All tests green!' };
+      },
+    });
+
+    // Session 1: ABORT cancels the task
+    const s1 = await manager.createSession();
+    await manager.sendMessage(s1.sessionId, 'Fix tests');
+    await manager.waitForBackgroundRuns();
+    const s1Tasks = await manager.listTasks(s1.sessionId);
+    expect(s1Tasks[0]?.status).toBe('WAITING');
+    const cbNode1 = s1Tasks[0]!.currentNodeId!;
+
+    const aborted = await manager.resolveCircuitBreaker(s1.sessionId, cbNode1, 'ABORT', 'Stop');
+    expect(aborted.status).toBe('CANCELLED');
+    await manager.waitForBackgroundRuns();
+    expect((await manager.listTasks(s1.sessionId))[0]?.status).toBe('CANCELLED');
+    expect((await manager.getSession(s1.sessionId))?.activeTaskId).toBeNull();
+
+    // Session 2: RESUME continues and completes
+    const s2 = await manager.createSession();
+    await manager.sendMessage(s2.sessionId, 'Fix tests');
+    await manager.waitForBackgroundRuns();
+    const s2Tasks = await manager.listTasks(s2.sessionId);
+    const cbNode2 = s2Tasks[0]!.currentNodeId!;
+
+    const resumed = await manager.resolveCircuitBreaker(
+      s2.sessionId,
+      cbNode2,
+      'RESUME',
+      'Check fixture'
+    );
+    expect(resumed.status).toBe('RUNNING');
+    await manager.waitForBackgroundRuns();
+    expect((await manager.listTasks(s2.sessionId))[0]?.status).toBe('COMPLETED');
+    expect((await manager.getSession(s2.sessionId))?.activeTaskId).toBeNull();
+
+    await manager.shutdown();
+  });
+
+  it('recovers cleanly from turn failures and aborts in-flight turns on destroySession without corrupting state', async () => {
+    const { db, lockManager, eventCache } = await createInfra();
+    const cluster = new FakeSandboxCluster();
+
+    let mode: 'throw' | 'hang' | 'ok' = 'throw';
+    let abortObserved = false;
+    let enteredHang!: () => void;
+    const hangEntered = new Promise<void>((resolve) => {
+      enteredHang = resolve;
+    });
+
+    const manager = new CodePilotSessionManager({
+      db,
+      lockManager,
+      eventCache,
+      sandboxFactory: cluster.createFactory(),
+      agentRunner: async (ctx) => {
+        if (mode === 'throw') {
+          throw new Error('Synthetic runner failure');
+        }
+        if (mode === 'hang') {
+          enteredHang();
+          await new Promise<void>((resolve) => {
+            if (ctx.signal.aborted) {
+              abortObserved = true;
+              resolve();
+              return;
+            }
+            ctx.signal.addEventListener(
+              'abort',
+              () => {
+                abortObserved = true;
+                resolve();
+              },
+              { once: true }
+            );
+          });
+          return { outcome: 'failed', assistantText: '', errorMessage: 'aborted' };
+        }
+        return { outcome: 'completed', assistantText: 'Recovered!' };
+      },
+    });
+
+    const { sessionId } = await manager.createSession();
+
+    // 1. Failing turn releases activeTaskId so next message succeeds
+    await manager.sendMessage(sessionId, 'Fail once');
+    await manager.waitForBackgroundRuns();
+    expect((await manager.listTasks(sessionId))[0]?.status).toBe('FAILED');
+    expect((await manager.getSession(sessionId))?.activeTaskId).toBeNull();
+
+    mode = 'ok';
+    await manager.sendMessage(sessionId, 'Retry now');
+    await manager.waitForBackgroundRuns();
+    expect((await manager.listTasks(sessionId))[1]?.status).toBe('COMPLETED');
+
+    // 2. destroySession during an active running turn aborts signal, cancels task, and destroys container
+    mode = 'hang';
+    await manager.sendMessage(sessionId, 'Long running work');
+    await hangEntered;
+
+    const destroyed = await manager.destroySession(sessionId, 'User closed tab');
+    expect(destroyed?.session.status).toBe('DESTROYED');
+    expect(destroyed?.cancelledTask?.status).toBe('CANCELLED');
+    await manager.waitForBackgroundRuns();
+
+    expect(abortObserved).toBe(true);
+    expect((await manager.getSession(sessionId))?.status).toBe('DESTROYED');
+    expect((await manager.listTasks(sessionId))[2]?.status).toBe('CANCELLED');
+
+    // Guard errors on missing/destroyed sessions and missing nodes
+    await expect(manager.sendMessage('missing_sess', 'hi')).rejects.toThrow(SessionNotFoundError);
+    await expect(manager.sendMessage(sessionId, 'after destroy')).rejects.toThrow(
+      SessionStateError
+    );
+    await expect(
+      manager.resolveApproval(sessionId, 'missing_appr', 'APPROVE')
+    ).rejects.toThrow(ApprovalNotFoundError);
+    await expect(
+      manager.resolveCircuitBreaker(sessionId, 'missing_cb', 'ABORT')
+    ).rejects.toThrow(TaskNodeNotFoundError);
+
+    await manager.shutdown();
+  });
+
+  it('destroys remote containers across replicas, handles snapshot failure on approval pause without orphan nodes, and isolates throwing metrics hooks', async () => {
+    const { db, lockManager, eventCache } = await createInfra();
+    const cluster = new FakeSandboxCluster();
+
+    // 1. Replica A creates session; Replica B destroys it and stops the remote container
+    const replicaA = new CodePilotSessionManager({
+      db,
+      lockManager,
+      eventCache,
+      sandboxFactory: cluster.createFactory(),
+      agentRunner: async () => ({ outcome: 'completed', assistantText: 'ok' }),
+    });
+    const replicaB = new CodePilotSessionManager({
+      db,
+      lockManager,
+      eventCache,
+      sandboxFactory: cluster.createFactory(),
+      agentRunner: async () => ({ outcome: 'completed', assistantText: 'ok' }),
+    });
+
+    const created = await replicaA.createSession({ files: { 'a.txt': '1' } });
+    expect(cluster.containers.get(created.sandboxId)?.running).toBe(true);
+
+    const destroyedRemote = await replicaB.destroySession(created.sessionId, 'Remote delete');
+    expect(destroyedRemote?.session.status).toBe('DESTROYED');
+    expect(cluster.containers.get(created.sandboxId)?.running).toBe(false);
+
+    // 2. Oversized workspace snapshot during approval pause fails turn cleanly with zero orphan APPROVAL nodes
+    const smallLimitManager = new CodePilotSessionManager({
+      db,
+      lockManager,
+      eventCache,
+      maxSnapshotBytes: 8,
+      sandboxFactory: cluster.createFactory(),
+      metrics: {
+        onApprovalResolved: () => {
+          throw new Error('metrics sink unavailable');
+        },
+      },
+      agentRunner: async () => ({
+        outcome: 'waiting_approval',
+        assistantText: '',
+        interceptedApproval: {
+          approvalId: 'appr_oversize',
+          toolCallId: 'tc_big',
+          toolName: 'bash',
+          toolArgs: { command: 'git push origin main' },
+          commandOrArgs: 'git push origin main',
+          riskLevel: 'HIGH',
+          ruleId: 'bash_git_push',
+          reason: 'requires approval',
+        },
+      }),
+    });
+
+    const bigSess = await smallLimitManager.createSession({
+      files: { 'big.txt': 'this file is much larger than 8 bytes' },
+    });
+    await smallLimitManager.sendMessage(bigSess.sessionId, 'push');
+    await smallLimitManager.waitForBackgroundRuns();
+
+    expect((await smallLimitManager.listTasks(bigSess.sessionId))[0]?.status).toBe('FAILED');
+    expect((await smallLimitManager.getSession(bigSess.sessionId))?.activeTaskId).toBeNull();
+    expect(await smallLimitManager.listPendingApprovals(bigSess.sessionId)).toEqual([]);
+
+    // 3. A throwing onApprovalResolved metrics hook must never strand a claimed approval task
+    let approvalRunCount = 0;
+    const throwingMetricsManager = new CodePilotSessionManager({
+      db,
+      lockManager,
+      eventCache,
+      sandboxFactory: cluster.createFactory(),
+      metrics: {
+        onApprovalIntercepted: () => {
+          throw new Error('metrics sink down');
+        },
+        onApprovalResolved: () => {
+          throw new Error('metrics sink down');
+        },
+      },
+      agentRunner: createPiAgentRunner({
+        llmBaseUrl: 'http://127.0.0.1:19999/v1',
+        llmApiKey: 'test-key',
+        llmModel: 'mock-model',
+        generateApprovalId: () => 'appr_metric_1',
+        streamFn: ((model: any) => {
+          approvalRunCount += 1;
+          if (approvalRunCount === 1) {
+            return makeAssistantStream(model, {
+              toolCalls: [
+                { id: 'tc_m', name: 'bash', arguments: { command: 'git push origin main' } },
+              ],
+            });
+          }
+          return makeAssistantStream(model, { text: 'Completed despite metrics error.' });
+        }) as unknown as PiStreamFn,
+      }),
+    });
+
+    const metricSess = await throwingMetricsManager.createSession();
+    await throwingMetricsManager.sendMessage(metricSess.sessionId, 'push');
+    await throwingMetricsManager.waitForBackgroundRuns();
+    await throwingMetricsManager.resolveApproval(metricSess.sessionId, 'appr_metric_1', 'APPROVE');
+    await throwingMetricsManager.waitForBackgroundRuns();
+
+    expect((await throwingMetricsManager.listTasks(metricSess.sessionId))[0]?.status).toBe(
+      'COMPLETED'
+    );
+    expect((await throwingMetricsManager.getSession(metricSess.sessionId))?.activeTaskId).toBeNull();
+
+    await replicaA.shutdown({ destroySandboxes: false });
+    await replicaB.shutdown();
+    await smallLimitManager.shutdown();
+    await throwingMetricsManager.shutdown();
+  });
+
+  it('prevents stale split-brain workers from writing context entries or emitting FAILED events, recovers idle-detach CAS races, and rejects new runs during shutdown', async () => {
+    const { db, lockManager, eventCache } = await createInfra();
+    const cluster = new FakeSandboxCluster();
+
+    // 1. Simulate split-brain: worker A starts task_1, another task takes over PG ownership,
+    // worker A attempts onPersistCheckpoint + failTurn -> both are fenced with zero stale writes/events.
+    let workerStarted!: () => void;
+    const startedPromise = new Promise<void>((resolve) => {
+      workerStarted = resolve;
+    });
+    let resumeStaleWorker!: () => void;
+    const staleGate = new Promise<void>((resolve) => {
+      resumeStaleWorker = resolve;
+    });
+    let fenceError: unknown;
+
+    const manager = new CodePilotSessionManager({
+      db,
+      lockManager,
+      eventCache,
+      sandboxFactory: cluster.createFactory(),
+      agentRunner: async (ctx) => {
+        workerStarted();
+        await staleGate;
+        const { SessionManager: PiSessionManager } = await import(
+          '@earendil-works/pi-coding-agent'
+        );
+        const sm = PiSessionManager.inMemory('/workspace', { id: ctx.sessionId });
+        sm.appendMessage({ role: 'user', content: 'stale branch', timestamp: Date.now() });
+        try {
+          await ctx.onPersistCheckpoint?.({ piSessionManager: sm, committedEntryIds: [] });
+        } catch (err) {
+          fenceError = err;
+          throw err;
+        }
+        return { outcome: 'completed', assistantText: 'should not commit' };
+      },
+    });
+
+    const created = await manager.createSession({ files: { 'index.ts': 'export const a = 1;' } });
+    const events: SseEventEnvelope[] = [];
+    const unsub = await manager.subscribeEvents(created.sessionId, 0, (ev) => {
+      events.push(ev);
+    });
+
+    await manager.sendMessage(created.sessionId, 'start task 1');
+    await startedPromise;
+
+    // Destroy session while worker A is paused mid-turn
+    await manager.destroySession(created.sessionId, 'Destroyed concurrently');
+    const eventCountAfterDestroy = events.length;
+
+    resumeStaleWorker();
+    await manager.waitForBackgroundRuns();
+    await unsub();
+
+    expect(fenceError).toBeDefined();
+    // Stale worker emitted NO session_error or done:FAILED after destroy
+    expect(events.slice(eventCountAfterDestroy).some((e) => e.type === 'session_error')).toBe(false);
+    expect(
+      events.slice(eventCountAfterDestroy).some((e) => e.type === 'done' && e.payload.status === 'FAILED')
+    ).toBe(false);
+
+    // 2. Cold-start retries CAS against null if async idle-detach cleared sandbox_id mid-start
+    let detachTriggered = false;
+    const raceManager = new CodePilotSessionManager({
+      db,
+      lockManager,
+      eventCache,
+      sandboxFactory: (opts) => {
+        const inner = cluster.createFactory()(opts);
+        const origStart = inner.start.bind(inner);
+        inner.start = async (initialFiles?: Record<string, string>) => {
+          const id = await origStart(initialFiles);
+          if (!initialFiles && !detachTriggered) {
+            detachTriggered = true;
+            // Simulate concurrent idle-destroy detaching the dead container while cold-starting
+            const sess = await raceManager.getSession(opts.sessionId);
+            if (sess?.sandboxId) {
+              const { SessionRepository } = await import('./storage/index.js');
+              await new SessionRepository(db).detachSandbox(opts.sessionId, sess.sandboxId);
+            }
+          }
+          return id;
+        };
+        return inner;
+      },
+      agentRunner: async () => ({ outcome: 'completed', assistantText: 'ok' }),
+    });
+
+    const raceSess = await raceManager.createSession({ files: { 'a.txt': 'ok' } });
+    // Kill original container & detach local reference so next getSessionFiles triggers cold start
+    cluster.containers.get(raceSess.sandboxId)!.running = false;
+    await raceManager.shutdown({ destroySandboxes: false });
+
+    // Create a fresh replica for the cold-start CAS race test
+    let replicaDetachTriggered = false;
+    const replicaC = new CodePilotSessionManager({
+      db,
+      lockManager,
+      eventCache,
+      sandboxFactory: (opts) => {
+        const inner = cluster.createFactory()(opts);
+        const origStart = inner.start.bind(inner);
+        inner.start = async (initialFiles?: Record<string, string>) => {
+          const id = await origStart(initialFiles);
+          if (!initialFiles && !replicaDetachTriggered) {
+            replicaDetachTriggered = true;
+            const sess = await replicaC.getSession(opts.sessionId);
+            if (sess?.sandboxId) {
+              const { SessionRepository } = await import('./storage/index.js');
+              await new SessionRepository(db).detachSandbox(opts.sessionId, sess.sandboxId);
+            }
+          }
+          return id;
+        };
+        return inner;
+      },
+      agentRunner: async () => ({ outcome: 'completed', assistantText: 'ok' }),
+    });
+
+    const recoveredFiles = await replicaC.getSessionFiles(raceSess.sessionId);
+    expect(recoveredFiles.sessionId).toBe(raceSess.sessionId);
+    expect(replicaDetachTriggered).toBe(true);
+    expect((await replicaC.getSession(raceSess.sessionId))?.sandboxId).toBeTruthy();
+
+    // 3. shutdown() rejects new sendMessage immediately
+    await replicaC.shutdown();
+    await expect(replicaC.sendMessage(raceSess.sessionId, 'after shutdown')).rejects.toThrow(
+      SessionStateError
+    );
+
+    await manager.shutdown();
+  });
+
+  it('auto-recovers orphaned RUNNING tasks on sendMessage, guards getSessionFiles during RUNNING turns, pauses sandbox idle timer, and closes owned githubClient on shutdown', async () => {
+    const { db, lockManager, eventCache } = await createInfra();
+    const cluster = new FakeSandboxCluster();
+
+    let pauseCalls = 0;
+    let resumeCalls = 0;
+    const baseFactory = cluster.createFactory();
+    const instrumentedFactory: SandboxFactory = (opts) => {
+      const sb = baseFactory(opts) as HardenedDockerSandbox & {
+        pauseIdleTimer: () => void;
+        resumeIdleTimer: () => void;
+      };
+      sb.pauseIdleTimer = () => {
+        pauseCalls += 1;
+      };
+      sb.resumeIdleTimer = () => {
+        resumeCalls += 1;
+      };
+      return sb;
+    };
+
+    const manager = new CodePilotSessionManager({
+      db,
+      lockManager,
+      eventCache,
+      sandboxFactory: instrumentedFactory,
+      agentRunner: async () => ({ outcome: 'completed', assistantText: 'recovered and done' }),
+    });
+
+    const { sessionId, sandboxId } = await manager.createSession({ files: { 'app.ts': '1' } });
+
+    // 1. Seed an orphaned RUNNING task directly in PostgreSQL (no live Redis lock held, simulating OOM/SIGKILL)
+    const {
+      ContextEntryRepository,
+      MessageRepository,
+      SessionRepository,
+      SnapshotRepository,
+      TaskNodeRepository,
+      TaskRepository,
+    } = await import('./storage/index.js');
+    const { ContextManager } = await import('./context-manager.js');
+    const { TaskCoordinator } = await import('./task-coordinator.js');
+    const rawCoordinator = new TaskCoordinator({
+      db,
+      sessions: new SessionRepository(db),
+      tasks: new TaskRepository(db),
+      taskNodes: new TaskNodeRepository(db),
+      messages: new MessageRepository(db),
+      snapshots: new SnapshotRepository(db),
+      contextManager: new ContextManager({
+        contextEntryRepo: new ContextEntryRepository(db),
+        db,
+      }),
+    });
+
+    await rawCoordinator.startUserTurn({
+      sessionId,
+      taskId: 'task_crashed',
+      turnNodeId: 'turn_crashed',
+      messageId: 'msg_crashed',
+      content: 'died mid-flight',
+    });
+
+    // While a task is marked RUNNING and container attach fails on a fresh replica,
+    // getSessionFiles MUST NOT cold-start & rebind a replacement container.
+    cluster.containers.get(sandboxId)!.running = false;
+    const readReplica = new CodePilotSessionManager({
+      db,
+      lockManager,
+      eventCache,
+      sandboxFactory: instrumentedFactory,
+      agentRunner: async () => ({ outcome: 'completed', assistantText: 'ok' }),
+    });
+    const containersBeforeFiles = cluster.containers.size;
+    await expect(readReplica.getSessionFiles(sessionId)).rejects.toThrow(SessionStateError);
+    expect(cluster.containers.size).toBe(containersBeforeFiles);
+
+    // sendMessage holds the exclusive Redis lock -> auto-recovers orphaned RUNNING task_crashed -> runs new turn
+    const accepted = await manager.sendMessage(sessionId, 'continue after crash');
+    expect(accepted.accepted).toBe(true);
+    await manager.waitForBackgroundRuns();
+
+    const allTasks = await manager.listTasks(sessionId);
+    expect(allTasks.find((t) => t.id === 'task_crashed')?.status).toBe('FAILED');
+    expect(allTasks.find((t) => t.id === accepted.taskId)?.status).toBe('COMPLETED');
+    expect(pauseCalls).toBeGreaterThanOrEqual(1);
+    expect(resumeCalls).toBe(pauseCalls);
+
+    // 2. Explicit recoverOrphanedTask returns null while a live worker holds the Redis lock
+    let liveStarted!: () => void;
+    const liveStartedPromise = new Promise<void>((r) => {
+      liveStarted = r;
+    });
+    let releaseLive!: () => void;
+    const liveGate = new Promise<void>((r) => {
+      releaseLive = r;
+    });
+
+    const injectedGithubClose = vi.fn(async () => {});
+    const liveManager = new CodePilotSessionManager({
+      db,
+      lockManager,
+      eventCache,
+      sandboxFactory: instrumentedFactory,
+      githubClient: {
+        isConfigured: false,
+        isConnected: false,
+        close: injectedGithubClose,
+      } as any,
+      agentRunner: async () => {
+        liveStarted();
+        await liveGate;
+        return { outcome: 'completed', assistantText: 'live finished' };
+      },
+    });
+
+    await liveManager.sendMessage(sessionId, 'live work');
+    await liveStartedPromise;
+    expect(await readReplica.recoverOrphanedTask(sessionId)).toBeNull();
+    releaseLive();
+    await liveManager.waitForBackgroundRuns();
+
+    // Injected githubClient is NOT closed by shutdown (caller owns its lifecycle)
+    await liveManager.shutdown({ destroySandboxes: false });
+    expect(injectedGithubClose).not.toHaveBeenCalled();
+
+    // Internally owned githubClient IS closed by shutdown
+    const ownedCloseSpy = vi.spyOn((manager as any).githubClient, 'close');
+    await manager.shutdown();
+    expect(ownedCloseSpy).toHaveBeenCalledTimes(1);
+
+    await readReplica.shutdown({ destroySandboxes: false });
+  });
+});

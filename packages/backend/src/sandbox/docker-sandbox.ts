@@ -263,6 +263,7 @@ export class HardenedDockerSandbox {
   private container: Docker.Container | null = null;
   private containerId: string | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
+  private idlePauseCount = 0;
   private destroyed = false;
 
   constructor(options: HardenedSandboxOptions) {
@@ -355,6 +356,7 @@ export class HardenedDockerSandbox {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
     }
+    this.idlePauseCount = 0;
     this.container = null;
     this.containerId = null;
   }
@@ -432,12 +434,29 @@ export class HardenedDockerSandbox {
     return this.container;
   }
 
+  public pauseIdleTimer(): void {
+    this.idlePauseCount += 1;
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  public resumeIdleTimer(): void {
+    if (this.idlePauseCount > 0) {
+      this.idlePauseCount -= 1;
+    }
+    if (this.idlePauseCount === 0 && !this.destroyed && this.container) {
+      this.touchIdleTimer();
+    }
+  }
+
   private touchIdleTimer(): void {
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
     }
-    if (this.destroyed || this.idleTimeoutMs <= 0) {
+    if (this.destroyed || this.idleTimeoutMs <= 0 || this.idlePauseCount > 0) {
       return;
     }
     this.idleTimer = setTimeout(() => {
@@ -552,10 +571,17 @@ export class HardenedDockerSandbox {
     options: {
       cwd?: string;
       timeoutMs?: number;
+      signal?: AbortSignal;
+      emitTerminalChunks?: boolean;
       onChunk?: (event: TerminalChunkEvent) => void;
     } = {}
   ): Promise<ExecResult> {
     const container = this.ensureRunningContainer();
+    if (options.signal?.aborted) {
+      throw new Error('Command aborted');
+    }
+
+    const emitTerminalChunks = options.emitTerminalChunks ?? true;
     const timeoutMs = options.timeoutMs ?? this.commandTimeoutMs;
     const workDir = options.cwd ? resolveWorkspacePath(options.cwd) : WORKSPACE_ROOT;
     const startedAt = Date.now();
@@ -571,6 +597,10 @@ export class HardenedDockerSandbox {
       Tty: false,
     });
 
+    if (options.signal?.aborted) {
+      throw new Error('Command aborted');
+    }
+
     const rawStream = await execInstance.start({ hijack: true, stdin: false });
 
     const stdoutPass = new PassThrough();
@@ -582,7 +612,9 @@ export class HardenedDockerSandbox {
       const text = chunk.toString('utf8');
       stdoutChunks.push(text);
       const event: TerminalChunkEvent = { stream: 'stdout', chunk: text };
-      this.onTerminalChunk?.(event);
+      if (emitTerminalChunks) {
+        this.onTerminalChunk?.(event);
+      }
       options.onChunk?.(event);
     });
 
@@ -590,7 +622,9 @@ export class HardenedDockerSandbox {
       const text = chunk.toString('utf8');
       stderrChunks.push(text);
       const event: TerminalChunkEvent = { stream: 'stderr', chunk: text };
-      this.onTerminalChunk?.(event);
+      if (emitTerminalChunks) {
+        this.onTerminalChunk?.(event);
+      }
       options.onChunk?.(event);
     });
 
@@ -600,10 +634,15 @@ export class HardenedDockerSandbox {
 
     await new Promise<void>((resolve, reject) => {
       let settled = false;
+      const onAbort = () => {
+        (rawStream as unknown as { destroy?: () => void }).destroy?.();
+        finish(new Error('Command aborted'));
+      };
       const finish = (err?: Error) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        options.signal?.removeEventListener('abort', onAbort);
         stdoutPass.end();
         stderrPass.end();
         if (err) reject(err);
@@ -616,11 +655,21 @@ export class HardenedDockerSandbox {
         const msg = `\n[sandbox] Command timed out after ${timeoutMs}ms\n`;
         stderrChunks.push(msg);
         const event: TerminalChunkEvent = { stream: 'stderr', chunk: msg };
-        this.onTerminalChunk?.(event);
+        if (emitTerminalChunks) {
+          this.onTerminalChunk?.(event);
+        }
         options.onChunk?.(event);
         (rawStream as unknown as { destroy?: () => void }).destroy?.();
         finish();
       }, timeoutMs + 2500);
+
+      if (options.signal) {
+        if (options.signal.aborted) {
+          onAbort();
+          return;
+        }
+        options.signal.addEventListener('abort', onAbort, { once: true });
+      }
 
       rawStream.on('end', () => finish());
       rawStream.on('close', () => finish());
@@ -649,6 +698,7 @@ export class HardenedDockerSandbox {
 
   /**
    * Lists workspace files (relative to /workspace), excluding .git and node_modules.
+   * Suppresses terminal chunk streaming so internal JSON metadata never leaks into UI terminals.
    */
   public async listFiles(subDir = '.'): Promise<SandboxFileEntry[]> {
     const targetDir = resolveWorkspacePath(subDir);
@@ -666,7 +716,9 @@ export class HardenedDockerSandbox {
     ].join('\n');
 
     const quotePosix = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
-    const res = await this.exec(`python3 -c ${quotePosix(pyScript)} ${quotePosix(targetDir)}`);
+    const res = await this.exec(`python3 -c ${quotePosix(pyScript)} ${quotePosix(targetDir)}`, {
+      emitTerminalChunks: false,
+    });
     if (res.exitCode !== 0) {
       throw new Error(`Failed to list sandbox files: ${res.stderr || res.stdout}`);
     }
