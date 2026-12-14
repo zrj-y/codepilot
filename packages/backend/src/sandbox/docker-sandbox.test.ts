@@ -180,7 +180,6 @@ describe('HardenedDockerSandbox', () => {
       sessionId: 'sess_2',
       runtime: 'runc',
       docker: mockDocker,
-      idleTimeoutMs: 0,
       onTerminalChunk: (ev) => chunks.push(`${ev.stream}:${ev.chunk}`),
     });
 
@@ -200,34 +199,6 @@ describe('HardenedDockerSandbox', () => {
     await sandbox.destroy(); // idempotent
     expect(mockContainer.stop).toHaveBeenCalledTimes(1);
     expect(mockContainer.remove).toHaveBeenCalledTimes(1);
-  });
-
-  it('auto-destroys idle sandbox after idleTimeoutMs', async () => {
-    const mockContainer = {
-      id: 'ctr_idle',
-      start: vi.fn().mockResolvedValue(undefined),
-      stop: vi.fn().mockResolvedValue(undefined),
-      remove: vi.fn().mockResolvedValue(undefined),
-    };
-    const mockDocker = {
-      createContainer: vi.fn().mockResolvedValue(mockContainer),
-    } as unknown as Docker;
-
-    const onIdleDestroy = vi.fn();
-    const sandbox = new HardenedDockerSandbox({
-      sessionId: 'sess_idle',
-      runtime: 'runc',
-      docker: mockDocker,
-      idleTimeoutMs: 5000,
-      onIdleDestroy,
-    });
-
-    await sandbox.start();
-    expect(sandbox.isDestroyed).toBe(false);
-
-    await vi.advanceTimersByTimeAsync(5000);
-    expect(sandbox.isDestroyed).toBe(true);
-    expect(onIdleDestroy).toHaveBeenCalledWith('ctr_idle');
   });
 
   it('exports and restores /workspace tar snapshots and enforces maxBytes limit', async () => {
@@ -266,7 +237,6 @@ describe('HardenedDockerSandbox', () => {
       sessionId: 'sess_snap',
       runtime: 'runc',
       docker: mockDocker,
-      idleTimeoutMs: 0,
     });
     await sandbox.start();
 
@@ -316,7 +286,6 @@ describe('HardenedDockerSandbox', () => {
       sessionId: 'sess_list',
       runtime: 'runc',
       docker: mockDocker,
-      idleTimeoutMs: 0,
     });
     await sandbox.start();
 
@@ -327,8 +296,6 @@ describe('HardenedDockerSandbox', () => {
   });
 
   it('attaches to running managed containers matching sessionId and rejects missing, stopped, or mismatched ones', async () => {
-    vi.useFakeTimers();
-
     const inspectRunning = vi.fn().mockResolvedValue({
       State: { Running: true },
       Config: {
@@ -385,13 +352,10 @@ describe('HardenedDockerSandbox', () => {
       },
     } as unknown as Docker;
 
-    const onIdleDestroy = vi.fn();
     const sandbox = new HardenedDockerSandbox({
       sessionId: 'sess_attach',
       runtime: 'runc',
       docker: mockDocker,
-      idleTimeoutMs: 5000,
-      onIdleDestroy,
     });
 
     expect(await sandbox.attach('')).toBe(false);
@@ -420,15 +384,13 @@ describe('HardenedDockerSandbox', () => {
     expect(await sandbox.attach('ctr_running')).toBe(false);
     expect(sandbox.id).toBeNull();
 
-    // Re-attach then detach: stops local idle timer without stopping/removing remote container
+    // Re-attach then detach: drops local references without stopping/removing remote container
     expect(await sandbox.attach('ctr_running')).toBe(true);
     sandbox.detach();
     expect(sandbox.id).toBeNull();
     expect(sandbox.isDestroyed).toBe(false);
-    await vi.advanceTimersByTimeAsync(10_000);
     expect(stopMock).not.toHaveBeenCalled();
     expect(removeMock).not.toHaveBeenCalled();
-    expect(onIdleDestroy).not.toHaveBeenCalled();
 
     // Race: destroy() called while inspect() is in-flight rejects late attach binding
     let resolveSlowInspect!: (val: unknown) => void;
@@ -451,27 +413,11 @@ describe('HardenedDockerSandbox', () => {
     });
     await expect(racingAttach).rejects.toThrow(/destroyed sandbox/);
 
-    // Fresh sandbox attaches and triggers idle destroy after inactivity
-    const idleSandbox = new HardenedDockerSandbox({
-      sessionId: 'sess_attach',
-      runtime: 'runc',
-      docker: mockDocker,
-      idleTimeoutMs: 5000,
-      onIdleDestroy,
-    });
-    expect(await idleSandbox.attach('ctr_running')).toBe(true);
-    await vi.advanceTimersByTimeAsync(5000);
-    expect(idleSandbox.isDestroyed).toBe(true);
-    expect(onIdleDestroy).toHaveBeenCalledWith('ctr_running');
-
     // Destroyed sandbox refuses attach
-    await expect(idleSandbox.attach('ctr_running')).rejects.toThrow(/destroyed sandbox/);
-    vi.useRealTimers();
+    await expect(sandbox.attach('ctr_running')).rejects.toThrow(/destroyed sandbox/);
   });
 
-  it('suppresses terminal chunks during listFiles, supports AbortSignal in exec, and pauses/resumes idle timer with ref-counting', async () => {
-    vi.useFakeTimers();
-
+  it('suppresses terminal chunks during listFiles and supports AbortSignal in exec', async () => {
     const emittedChunks: string[] = [];
     let holdExecStream = false;
     const containerExec = vi.fn().mockImplementation(async (opts: { Cmd: string[] }) => ({
@@ -506,14 +452,11 @@ describe('HardenedDockerSandbox', () => {
       },
     } as unknown as Docker;
 
-    const onIdleDestroy = vi.fn();
     const sandbox = new HardenedDockerSandbox({
       sessionId: 'sess_ctrl',
       runtime: 'runc',
       docker: mockDocker,
-      idleTimeoutMs: 5000,
       onTerminalChunk: (ev) => emittedChunks.push(ev.chunk),
-      onIdleDestroy,
     });
 
     await sandbox.start();
@@ -527,18 +470,7 @@ describe('HardenedDockerSandbox', () => {
     expect(normalRes.stdout).toBe('hello');
     expect(emittedChunks).toEqual(['hello']);
 
-    // 2. pauseIdleTimer (ref-counted) prevents idle destroy until all pauses resume
-    sandbox.pauseIdleTimer();
-    sandbox.pauseIdleTimer();
-    await vi.advanceTimersByTimeAsync(20_000);
-    expect(sandbox.isDestroyed).toBe(false);
-    expect(onIdleDestroy).not.toHaveBeenCalled();
-
-    sandbox.resumeIdleTimer(); // still 1 pause active
-    await vi.advanceTimersByTimeAsync(20_000);
-    expect(sandbox.isDestroyed).toBe(false);
-
-    // 3. exec aborts cleanly when AbortSignal fires
+    // 2. exec aborts cleanly when AbortSignal fires
     const preAborted = new AbortController();
     preAborted.abort();
     await expect(sandbox.exec('echo skip', { signal: preAborted.signal })).rejects.toThrow(
@@ -551,13 +483,5 @@ describe('HardenedDockerSandbox', () => {
     await Promise.resolve();
     liveAc.abort();
     await expect(pendingExec).rejects.toThrow(/aborted/i);
-
-    // Final resume re-arms the idle timer
-    sandbox.resumeIdleTimer();
-    await vi.advanceTimersByTimeAsync(5000);
-    expect(sandbox.isDestroyed).toBe(true);
-    expect(onIdleDestroy).toHaveBeenCalledWith('ctr_ctrl');
-
-    vi.useRealTimers();
   });
 });

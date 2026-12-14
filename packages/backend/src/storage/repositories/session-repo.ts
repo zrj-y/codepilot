@@ -1,6 +1,6 @@
-import { and, desc, eq, isNull, ne } from 'drizzle-orm';
+import { and, asc, desc, eq, isNotNull, isNull, lte, ne, notExists } from 'drizzle-orm';
 import type { Database, DrizzleDb } from '../db.js';
-import { sessions } from '../schema.js';
+import { sessions, tasks } from '../schema.js';
 import type { SessionRecord } from '../types.js';
 
 export interface InsertSessionInput {
@@ -121,20 +121,22 @@ export class SessionRepository {
   /**
    * Detaches a reclaimed/idle sandbox container from a non-destroyed session
    * using strict Compare-And-Swap against `expectedSandboxId`.
+   * Pass `updatedAt: null` to avoid bumping `sessions.updated_at` during background GC.
    */
   public async detachSandbox(
     id: string,
     expectedSandboxId: string,
-    updatedAt?: number,
+    updatedAt?: number | null,
     tx?: DrizzleDb
   ): Promise<SessionRecord | null> {
     const executor = tx ?? this.db.client;
+    const patch: { sandboxId: null; updatedAt?: number } = { sandboxId: null };
+    if (updatedAt !== null) {
+      patch.updatedAt = updatedAt ?? Date.now();
+    }
     const [row] = await executor
       .update(sessions)
-      .set({
-        sandboxId: null,
-        updatedAt: updatedAt ?? Date.now(),
-      })
+      .set(patch)
       .where(
         and(
           eq(sessions.id, id),
@@ -199,5 +201,35 @@ export class SessionRepository {
       .update(sessions)
       .set({ updatedAt: updatedAt ?? Date.now() })
       .where(and(eq(sessions.id, id), ne(sessions.status, 'DESTROYED')));
+  }
+
+  /**
+   * Lists READY sessions that still hold a bound sandbox container, have no `RUNNING` task,
+   * and have not been updated since `updatedBeforeMs` (eligible for idle container reclamation).
+   */
+  public async listIdleWithSandbox(
+    updatedBeforeMs: number,
+    limit = 100,
+    tx?: DrizzleDb
+  ): Promise<SessionRecord[]> {
+    const executor = tx ?? this.db.client;
+    return executor
+      .select()
+      .from(sessions)
+      .where(
+        and(
+          eq(sessions.status, 'READY'),
+          isNotNull(sessions.sandboxId),
+          lte(sessions.updatedAt, updatedBeforeMs),
+          notExists(
+            executor
+              .select({ id: tasks.id })
+              .from(tasks)
+              .where(and(eq(tasks.sessionId, sessions.id), eq(tasks.status, 'RUNNING')))
+          )
+        )
+      )
+      .orderBy(asc(sessions.updatedAt))
+      .limit(limit);
   }
 }

@@ -217,7 +217,6 @@ class FakeSandboxCluster {
         image: 'codepilot-sandbox:test',
         runtime: 'runc',
         commandTimeoutMs: 30_000,
-        idleTimeoutMs: 0,
         get id() {
           return boundId;
         },
@@ -1053,32 +1052,15 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
     await manager.shutdown();
   });
 
-  it('auto-recovers orphaned RUNNING tasks on sendMessage, guards getSessionFiles during RUNNING turns, pauses sandbox idle timer, and closes owned githubClient on shutdown', async () => {
+  it('auto-recovers orphaned RUNNING tasks on sendMessage, guards getSessionFiles during RUNNING turns, reclaims idle containers via PG without touching RUNNING turns, and closes owned githubClient on shutdown', async () => {
     const { db, lockManager, eventCache } = await createInfra();
     const cluster = new FakeSandboxCluster();
-
-    let pauseCalls = 0;
-    let resumeCalls = 0;
-    const baseFactory = cluster.createFactory();
-    const instrumentedFactory: SandboxFactory = (opts) => {
-      const sb = baseFactory(opts) as HardenedDockerSandbox & {
-        pauseIdleTimer: () => void;
-        resumeIdleTimer: () => void;
-      };
-      sb.pauseIdleTimer = () => {
-        pauseCalls += 1;
-      };
-      sb.resumeIdleTimer = () => {
-        resumeCalls += 1;
-      };
-      return sb;
-    };
 
     const manager = new CodePilotSessionManager({
       db,
       lockManager,
       eventCache,
-      sandboxFactory: instrumentedFactory,
+      sandboxFactory: cluster.createFactory(),
       agentRunner: async () => ({ outcome: 'completed', assistantText: 'recovered and done' }),
     });
 
@@ -1123,7 +1105,7 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
       db,
       lockManager,
       eventCache,
-      sandboxFactory: instrumentedFactory,
+      sandboxFactory: cluster.createFactory(),
       agentRunner: async () => ({ outcome: 'completed', assistantText: 'ok' }),
     });
     const containersBeforeFiles = cluster.containers.size;
@@ -1138,10 +1120,13 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
     const allTasks = await manager.listTasks(sessionId);
     expect(allTasks.find((t) => t.id === 'task_crashed')?.status).toBe('FAILED');
     expect(allTasks.find((t) => t.id === accepted.taskId)?.status).toBe('COMPLETED');
-    expect(pauseCalls).toBeGreaterThanOrEqual(1);
-    expect(resumeCalls).toBe(pauseCalls);
 
-    // 2. Explicit recoverOrphanedTask returns null while a live worker holds the Redis lock
+    // 2. PG-backed idle reclamation:
+    //    - Reclaims idle sessions (saving initial files snapshot if absent) & clears sandbox_id
+    //    - Never reclaims a session with an actively RUNNING turn
+    const idleSess = await manager.createSession({ files: { 'init.txt': 'saved-before-reclaim' } });
+    const futureNow = Date.now() + 20 * 60 * 1000;
+
     let liveStarted!: () => void;
     const liveStartedPromise = new Promise<void>((r) => {
       liveStarted = r;
@@ -1156,7 +1141,7 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
       db,
       lockManager,
       eventCache,
-      sandboxFactory: instrumentedFactory,
+      sandboxFactory: cluster.createFactory(),
       githubClient: {
         isConfigured: false,
         isConnected: false,
@@ -1171,7 +1156,27 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
 
     await liveManager.sendMessage(sessionId, 'live work');
     await liveStartedPromise;
+
+    // Live RUNNING session is skipped by BOTH recoverOrphanedTask and reclaimIdleSandboxes
     expect(await readReplica.recoverOrphanedTask(sessionId)).toBeNull();
+    const reclaimed = await readReplica.reclaimIdleSandboxes({
+      idleTimeoutMs: 15 * 60 * 1000,
+      now: futureNow,
+    });
+    expect(reclaimed.map((r) => r.sessionId)).toEqual([idleSess.sessionId]);
+    expect(cluster.containers.get(idleSess.sandboxId)?.running).toBe(false);
+    expect((await readReplica.getSession(idleSess.sessionId))?.sandboxId).toBeNull();
+
+    // Cold-starting the reclaimed idle session restores its initial files transparently
+    const restoredFiles = await readReplica.getSessionFiles(idleSess.sessionId);
+    expect(restoredFiles.files).toEqual([
+      {
+        path: 'init.txt',
+        size: Buffer.byteLength('saved-before-reclaim', 'utf8'),
+        content: 'saved-before-reclaim',
+      },
+    ]);
+
     releaseLive();
     await liveManager.waitForBackgroundRuns();
 
@@ -1185,5 +1190,180 @@ describe('CodePilotSessionManager (stateless runtime orchestration)', () => {
     expect(ownedCloseSpy).toHaveBeenCalledTimes(1);
 
     await readReplica.shutdown({ destroySandboxes: false });
+  });
+
+  it('protects live handles from stale ensureForSession callers, refreshes stale snapshots on reclaim, preserves updatedAt, isolates GC errors, and blocks/drains createSession on shutdown', async () => {
+    const { db, lockManager, eventCache } = await createInfra();
+    const cluster = new FakeSandboxCluster();
+    const baseFactory = cluster.createFactory();
+
+    const failExportSessionIds = new Set<string>();
+    let blockStartForNext = false;
+    let releaseBlockedStart!: () => void;
+    let blockedStartEntered!: () => void;
+    const blockedStartEnteredPromise = new Promise<void>((r) => {
+      blockedStartEntered = r;
+    });
+    const blockedStartGate = new Promise<void>((r) => {
+      releaseBlockedStart = r;
+    });
+
+    let activeSandboxCount = 0;
+    const customFactory: SandboxFactory = (opts) => {
+      const sb = baseFactory(opts);
+      const origStart = sb.start.bind(sb);
+      const origExport = sb.exportWorkspaceSnapshot.bind(sb);
+      sb.start = async (initialFiles) => {
+        if (blockStartForNext) {
+          blockStartForNext = false;
+          blockedStartEntered();
+          await blockedStartGate;
+        }
+        return origStart(initialFiles);
+      };
+      sb.exportWorkspaceSnapshot = async (maxBytes) => {
+        if (failExportSessionIds.has(opts.sessionId)) {
+          throw new Error('Simulated tar export failure');
+        }
+        return origExport(maxBytes);
+      };
+      return sb;
+    };
+
+    let turnPaused!: () => void;
+    const turnPausedPromise = new Promise<void>((r) => {
+      turnPaused = r;
+    });
+    let resumeTurn!: () => void;
+    const turnGate = new Promise<void>((r) => {
+      resumeTurn = r;
+    });
+
+    let turnCount = 0;
+    const manager = new CodePilotSessionManager({
+      db,
+      lockManager,
+      eventCache,
+      sandboxFactory: customFactory,
+      metrics: {
+        onSandboxCountChange: (delta) => {
+          activeSandboxCount += delta;
+        },
+      },
+      agentRunner: async ({ sandbox }) => {
+        turnCount += 1;
+        if (turnCount === 1) {
+          await sandbox.writeFile('state.txt', 'v1');
+          return { outcome: 'completed', assistantText: 'wrote v1' };
+        }
+        // Turn 2 runs on a freshly cold-started container; verify it restored the refreshed
+        // v2-unsnapshotted snapshot from idle reclamation, then pause mid-turn so a stale
+        // caller races with `ensureForSession`, and verify the handle still works.
+        const restoredBeforeTurn2 = await sandbox.readFile('state.txt');
+        await sandbox.writeFile('state.txt', `${restoredBeforeTurn2}->v2-during-turn`);
+        turnPaused();
+        await turnGate;
+        const stillReadable = await sandbox.readFile('state.txt');
+        return { outcome: 'completed', assistantText: `read:${stillReadable}` };
+      },
+    });
+
+    // 1. Stale snapshot refresh + updatedAt preservation + per-candidate error isolation + failed backup skip
+    const s1 = await manager.createSession({ files: { 'state.txt': 'v0' } });
+    await manager.sendMessage(s1.sessionId, 'turn 1');
+    await manager.waitForBackgroundRuns();
+
+    // Simulate a later un-snapshotted edit in the live container (e.g. failed turn / missed best-effort snapshot)
+    cluster.containers.get(s1.sandboxId)!.files.set('/workspace/state.txt', 'v2-unsnapshotted');
+
+    const sFailBackup = await manager.createSession({ files: { 'important.txt': 'do-not-lose' } });
+    failExportSessionIds.add(sFailBackup.sessionId);
+
+    const sLockError = await manager.createSession({ files: { 'err.txt': 'ok' } });
+
+    const s1Before = await manager.getSession(s1.sessionId);
+    const futureNow = Date.now() + 30 * 60 * 1000;
+
+    // Force lockManager.withSessionLock to throw for `sLockError` only
+    const origWithLock = lockManager.withSessionLock.bind(lockManager);
+    const lockSpy = vi
+      .spyOn(lockManager, 'withSessionLock')
+      .mockImplementation(async (sid, fn, opts) => {
+        if (sid === sLockError.sessionId) {
+          throw new Error('Simulated Redis timeout');
+        }
+        return origWithLock(sid, fn, opts);
+      });
+
+    const reclaimed = await manager.reclaimIdleSandboxes({
+      idleTimeoutMs: 15 * 60 * 1000,
+      now: futureNow,
+    });
+    lockSpy.mockRestore();
+
+    // Only s1 was reclaimed; sFailBackup kept its live container intact; sLockError did not abort sweep
+    expect(reclaimed.map((r) => r.sessionId)).toEqual([s1.sessionId]);
+    expect(cluster.containers.get(s1.sandboxId)?.running).toBe(false);
+    expect(cluster.containers.get(sFailBackup.sandboxId)?.running).toBe(true);
+    expect((await manager.getSession(sFailBackup.sessionId))?.sandboxId).toBe(
+      sFailBackup.sandboxId
+    );
+
+    // Reclaiming s1 did NOT bump s1.updatedAt to futureNow
+    const s1AfterReclaim = await manager.getSession(s1.sessionId);
+    expect(s1AfterReclaim?.sandboxId).toBeNull();
+    expect(s1AfterReclaim?.updatedAt).toBe(s1Before?.updatedAt);
+
+    // 2. Stale ensureForSession caller during an active turn on a freshly cold-started container
+    //    must NOT detach or evict the running turn's live sandbox handle.
+    const staleSnapshot = { ...s1AfterReclaim! }; // sandboxId: null
+    await manager.sendMessage(s1.sessionId, 'turn 2');
+    await turnPausedPromise;
+
+    const liveHandle = await (manager as any).sandboxManager.ensureForSession(staleSnapshot, {
+      allowColdStart: false,
+    });
+    expect(liveHandle.id).toBeTruthy();
+
+    // Also verify the cold-started container had restored the refreshed v2-unsnapshotted snapshot
+    // before turn 2 overwrote it (test via a separate reclaimed session with stale snapshot)
+    resumeTurn();
+    await manager.waitForBackgroundRuns();
+
+    const s1Msgs = await manager.listMessages(s1.sessionId);
+    expect(s1Msgs.at(-1)?.content).toBe('read:v2-unsnapshotted->v2-during-turn');
+
+    // Verify stale snapshot refresh explicitly: mutate s1 container again, reclaim, cold-start via getSessionFiles
+    const s1Current = (await manager.getSession(s1.sessionId))!;
+    cluster.containers.get(s1Current.sandboxId!)!.files.set('/workspace/state.txt', 'v3-refreshed');
+    failExportSessionIds.delete(sFailBackup.sessionId);
+    const reclaimed2 = await manager.reclaimIdleSandboxes({
+      idleTimeoutMs: 15 * 60 * 1000,
+      now: Date.now() + 60 * 60 * 1000,
+    });
+    expect(reclaimed2.some((r) => r.sessionId === s1.sessionId)).toBe(true);
+
+    const restored = await manager.getSessionFiles(s1.sessionId);
+    expect(restored.files.find((f) => f.path === 'state.txt')?.content).toBe('v3-refreshed');
+
+    // 3. shutdown() drains in-flight provisionInitial without leaking containers and rejects new work
+    blockStartForNext = true;
+    const inflightCreate = manager.createSession({ files: { 'late.txt': 'x' } });
+    await blockedStartEnteredPromise;
+
+    const shutdownPromise = manager.shutdown();
+    releaseBlockedStart();
+
+    await expect(inflightCreate).rejects.toBeInstanceOf(SessionStateError);
+    await shutdownPromise;
+
+    // Every container in the cluster has been torn down and tracked count returned to 0
+    expect(activeSandboxCount).toBe(0);
+    for (const ctr of cluster.containers.values()) {
+      expect(ctr.running).toBe(false);
+    }
+
+    await expect(manager.createSession()).rejects.toBeInstanceOf(SessionStateError);
+    expect(await manager.reclaimIdleSandboxes()).toEqual([]);
   });
 });

@@ -35,10 +35,8 @@ export interface HardenedSandboxOptions {
   image?: string;
   runtime?: string;
   commandTimeoutMs?: number;
-  idleTimeoutMs?: number;
   docker?: Docker;
   onTerminalChunk?: (event: TerminalChunkEvent) => void;
-  onIdleDestroy?: (sandboxId: string) => void;
 }
 
 export interface DockerClientConfig {
@@ -254,16 +252,12 @@ export class HardenedDockerSandbox {
   public readonly image: string;
   public readonly runtime: string;
   public readonly commandTimeoutMs: number;
-  public readonly idleTimeoutMs: number;
 
   private readonly docker: Docker;
   private readonly onTerminalChunk?: (event: TerminalChunkEvent) => void;
-  private readonly onIdleDestroy?: (sandboxId: string) => void;
 
   private container: Docker.Container | null = null;
   private containerId: string | null = null;
-  private idleTimer: NodeJS.Timeout | null = null;
-  private idlePauseCount = 0;
   private destroyed = false;
 
   constructor(options: HardenedSandboxOptions) {
@@ -271,10 +265,8 @@ export class HardenedDockerSandbox {
     this.image = options.image ?? process.env.SANDBOX_IMAGE ?? DEFAULT_SANDBOX_IMAGE;
     this.runtime = options.runtime ?? process.env.SANDBOX_RUNTIME ?? 'runc';
     this.commandTimeoutMs = options.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
-    this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
     this.docker = options.docker ?? createDockerClient();
     this.onTerminalChunk = options.onTerminalChunk;
-    this.onIdleDestroy = options.onIdleDestroy;
   }
 
   public get id(): string | null {
@@ -338,7 +330,6 @@ export class HardenedDockerSandbox {
 
     this.container = container;
     this.containerId = container.id;
-    this.touchIdleTimer();
 
     if (initialFiles && Object.keys(initialFiles).length > 0) {
       await this.writeFiles(initialFiles);
@@ -348,15 +339,10 @@ export class HardenedDockerSandbox {
   }
 
   /**
-   * Detaches local container references and clears the idle timer without stopping
-   * or removing the remote Docker container (safe for stateless request-scoped wrappers).
+   * Detaches local container references without stopping or removing the remote Docker container
+   * (safe for stateless request-scoped wrappers).
    */
   public detach(): void {
-    if (this.idleTimer) {
-      clearTimeout(this.idleTimer);
-      this.idleTimer = null;
-    }
-    this.idlePauseCount = 0;
     this.container = null;
     this.containerId = null;
   }
@@ -419,7 +405,6 @@ export class HardenedDockerSandbox {
 
     this.container = container;
     this.containerId = normalizedId;
-    this.touchIdleTimer();
     return true;
   }
 
@@ -430,42 +415,7 @@ export class HardenedDockerSandbox {
     if (!this.container) {
       throw new Error('Sandbox container has not been started');
     }
-    this.touchIdleTimer();
     return this.container;
-  }
-
-  public pauseIdleTimer(): void {
-    this.idlePauseCount += 1;
-    if (this.idleTimer) {
-      clearTimeout(this.idleTimer);
-      this.idleTimer = null;
-    }
-  }
-
-  public resumeIdleTimer(): void {
-    if (this.idlePauseCount > 0) {
-      this.idlePauseCount -= 1;
-    }
-    if (this.idlePauseCount === 0 && !this.destroyed && this.container) {
-      this.touchIdleTimer();
-    }
-  }
-
-  private touchIdleTimer(): void {
-    if (this.idleTimer) {
-      clearTimeout(this.idleTimer);
-      this.idleTimer = null;
-    }
-    if (this.destroyed || this.idleTimeoutMs <= 0 || this.idlePauseCount > 0) {
-      return;
-    }
-    this.idleTimer = setTimeout(() => {
-      const destroyedId = this.containerId ?? this.sessionId;
-      void this.destroy().then(() => {
-        this.onIdleDestroy?.(destroyedId);
-      });
-    }, this.idleTimeoutMs);
-    this.idleTimer.unref?.();
   }
 
   /**
@@ -685,8 +635,6 @@ export class HardenedDockerSandbox {
       }
     }
 
-    this.touchIdleTimer();
-
     return {
       exitCode,
       stdout: stdoutChunks.join(''),
@@ -726,14 +674,9 @@ export class HardenedDockerSandbox {
   }
 
   /**
-   * Stops and removes the underlying container and cancels idle GC timer.
+   * Stops and removes the underlying container.
    */
   public async destroy(): Promise<void> {
-    if (this.idleTimer) {
-      clearTimeout(this.idleTimer);
-      this.idleTimer = null;
-    }
-
     if (this.destroyed) {
       return;
     }

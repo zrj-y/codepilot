@@ -438,15 +438,19 @@ export class TaskCoordinator {
   public async detachSandbox(
     sessionId: string,
     expectedSandboxId: string,
-    now?: number
+    now?: number | null
   ): Promise<SessionRecord | null> {
-    return this.sessions.detachSandbox(sessionId, expectedSandboxId, now ?? Date.now());
+    return this.sessions.detachSandbox(
+      sessionId,
+      expectedSandboxId,
+      now === null ? null : (now ?? Date.now())
+    );
   }
 
   public async saveWorkspaceSnapshot(
     sessionId: string,
     archiveBytes: Buffer,
-    options: { now?: number; tx?: DrizzleDb } = {}
+    options: { now?: number; touchSession?: boolean; tx?: DrizzleDb } = {}
   ): Promise<WorkspaceSnapshotRecord> {
     this.assertSnapshotSize(sessionId, archiveBytes);
     const ts = options.now ?? Date.now();
@@ -470,7 +474,9 @@ export class TaskCoordinator {
           },
           tx
         );
-        await this.sessions.touchUpdatedAt(sessionId, ts, tx);
+        if (options.touchSession !== false) {
+          await this.sessions.touchUpdatedAt(sessionId, ts, tx);
+        }
         return snapshot;
       },
       options.tx
