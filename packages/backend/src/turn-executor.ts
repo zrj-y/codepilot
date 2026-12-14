@@ -225,7 +225,7 @@ async function executeApprovedTool(
  * Executes claimed agent turns and human-approval resumptions:
  * - Runs Pi SDK via `AgentRunner` with PostgreSQL `(active_task_id, current_node_id)` fenced checkpoints
  * - Talks to PostgreSQL exclusively via `TaskCoordinator` (no raw repository dependencies)
- * - Reconciles ambiguous commit errors against PostgreSQL MVCC state so terminal/waiting SSE
+ * - Reconciles ambiguous commit errors against persisted task/turn state so terminal/waiting SSE
  *   notifications are emitted if and only if PostgreSQL committed the matching state transition
  */
 export class TurnExecutor {
@@ -261,7 +261,7 @@ export class TurnExecutor {
 
   /**
    * Executes a `TaskCoordinator` turn state commit and reconciles ambiguous non-transition
-   * errors (e.g. connection drop after PG commit) against a single-statement MVCC read.
+   * errors (e.g. connection drop after PG commit) against persisted turn state.
    * - Returns `'committed'` iff PostgreSQL holds the expected transitioned state.
    * - Returns `'fenced'` if PostgreSQL explicitly rejected ownership (`TaskStateTransitionError`).
    * - Rethrows if the transaction rolled back or PostgreSQL could not confirm the transition.
@@ -325,7 +325,7 @@ export class TurnExecutor {
         firstErr
       );
 
-      // Reconcile against PostgreSQL (single-statement MVCC snapshot) to distinguish:
+      // Reconcile against persisted turn state to distinguish:
       // (a) Ambiguous commit: PG committed Attempt 1 before the driver/network threw.
       // (b) Rolled back while still RUNNING: retry minimal state-only commit without piDelta.
       // (c) Concurrently destroyed / no longer RUNNING: stop without emitting stale SSE.

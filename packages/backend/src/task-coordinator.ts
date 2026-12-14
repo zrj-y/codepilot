@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { and, eq } from 'drizzle-orm';
+import { eq } from 'drizzle-orm';
 import type { SessionEntry, SessionManager as PiSessionManager } from '@earendil-works/pi-coding-agent';
 import type {
   ApplyApprovalOutcomeResult,
@@ -10,11 +10,7 @@ import type {
 import { DEFAULT_MAX_SNAPSHOT_BYTES, WORKSPACE_ROOT } from './sandbox/docker-sandbox.js';
 import {
   SandboxRepository,
-  sandboxes as sandboxesTable,
   sessions as sessionsTable,
-  taskNodes as taskNodesTable,
-  tasks as tasksTable,
-  workspaceSnapshots as workspaceSnapshotsTable,
   type ApprovalDecision,
   type Database,
   type DrizzleDb,
@@ -773,29 +769,18 @@ export class TaskCoordinator {
   }
 
   /**
-   * Single-statement MVCC snapshot read of a session's readiness and current `ACTIVE` sandbox
-   * (zero write lock; cannot observe split state across concurrent `destroySession`).
+   * Reads a session's readiness and current `ACTIVE` sandbox via pure single-table repositories
+   * (zero write lock, no cross-table SQL joins).
    */
   public async getReadySessionActiveSandbox(
     sessionId: string
   ): Promise<ReadySessionActiveSandboxResult> {
-    const [row] = await this.db.client
-      .select({
-        session: sessionsTable,
-        activeSandbox: sandboxesTable,
-      })
-      .from(sessionsTable)
-      .leftJoin(
-        sandboxesTable,
-        and(eq(sandboxesTable.sessionId, sessionsTable.id), eq(sandboxesTable.status, 'ACTIVE'))
-      )
-      .where(eq(sessionsTable.id, sessionId))
-      .limit(1);
-
-    if (!row || row.session.status !== 'READY') {
-      return { status: 'not_ready', sessionStatus: row?.session.status ?? 'missing' };
+    const session = await this.sessions.findById(sessionId);
+    if (!session || session.status !== 'READY') {
+      return { status: 'not_ready', sessionStatus: session?.status ?? 'missing' };
     }
-    return { status: 'ready', session: row.session, activeSandbox: row.activeSandbox };
+    const activeSandbox = await this.sandboxes.findActiveBySession(sessionId);
+    return { status: 'ready', session, activeSandbox };
   }
 
   public listIdleActiveSandboxes(
@@ -818,40 +803,23 @@ export class TaskCoordinator {
   }
 
   /**
-   * Single-statement MVCC snapshot read (`LEFT JOIN`) of `(session, task, turnNode)` state
-   * so `TurnExecutor` can reconcile ambiguous commit errors against PostgreSQL without split snapshots.
+   * Reads `(task, turnNode, session)` via pure single-table repositories so `TurnExecutor`
+   * can reconcile ambiguous commit errors without coupling to cross-table SQL joins.
+   * Reads monotonic `(task, turnNode)` first and `session` last so a concurrent destroy is
+   * observed immediately.
    */
   public async getTurnExecutionState(
     sessionId: string,
     taskId: string,
     turnNodeId: string
   ): Promise<TurnExecutionState> {
-    const [row] = await this.db.client
-      .select({
-        sessionStatus: sessionsTable.status,
-        activeTaskId: sessionsTable.activeTaskId,
-        taskStatus: tasksTable.status,
-        taskCurrentNodeId: tasksTable.currentNodeId,
-        turnNodeStatus: taskNodesTable.status,
-        turnNodeReason: taskNodesTable.reason,
-      })
-      .from(sessionsTable)
-      .leftJoin(
-        tasksTable,
-        and(eq(tasksTable.id, taskId), eq(tasksTable.sessionId, sessionsTable.id))
-      )
-      .leftJoin(
-        taskNodesTable,
-        and(
-          eq(taskNodesTable.id, turnNodeId),
-          eq(taskNodesTable.taskId, taskId),
-          eq(taskNodesTable.sessionId, sessionsTable.id)
-        )
-      )
-      .where(eq(sessionsTable.id, sessionId))
-      .limit(1);
+    const [task, turnNode] = await Promise.all([
+      this.tasks.findById(taskId),
+      this.taskNodes.findBySessionAndId(sessionId, turnNodeId),
+    ]);
+    const session = await this.sessions.findById(sessionId);
 
-    if (!row) {
+    if (!session) {
       return {
         sessionStatus: 'missing',
         activeTaskId: null,
@@ -862,13 +830,16 @@ export class TaskCoordinator {
       };
     }
 
+    const matchedTask = task && task.sessionId === sessionId ? task : null;
+    const matchedNode = turnNode && turnNode.taskId === taskId ? turnNode : null;
+
     return {
-      sessionStatus: row.sessionStatus,
-      activeTaskId: row.activeTaskId,
-      taskStatus: row.taskStatus ?? 'missing',
-      taskCurrentNodeId: row.taskCurrentNodeId ?? null,
-      turnNodeStatus: row.turnNodeStatus ?? 'missing',
-      turnNodeReason: row.turnNodeReason ?? null,
+      sessionStatus: session.status,
+      activeTaskId: session.activeTaskId,
+      taskStatus: matchedTask?.status ?? 'missing',
+      taskCurrentNodeId: matchedTask?.currentNodeId ?? null,
+      turnNodeStatus: matchedNode?.status ?? 'missing',
+      turnNodeReason: matchedNode?.reason ?? null,
     };
   }
 
@@ -877,25 +848,16 @@ export class TaskCoordinator {
   }
 
   /**
-   * Single-statement MVCC snapshot read (`LEFT JOIN`) of session readiness and
-   * `workspace_snapshots`, guaranteeing under PostgreSQL `READ COMMITTED` that a
-   * concurrently destroyed session can never be observed as `READY` with a deleted `null` snapshot.
+   * Reads session readiness and persisted `workspace_snapshots` via pure single-table repositories
+   * (zero write lock, storage-agnostic across future snapshot backends).
    */
   public async readReadySessionSnapshot(sessionId: string): Promise<ReadySessionSnapshotResult> {
-    const [row] = await this.db.client
-      .select({
-        sessionStatus: sessionsTable.status,
-        snapshot: workspaceSnapshotsTable,
-      })
-      .from(sessionsTable)
-      .leftJoin(workspaceSnapshotsTable, eq(workspaceSnapshotsTable.sessionId, sessionsTable.id))
-      .where(eq(sessionsTable.id, sessionId))
-      .limit(1);
-
-    if (!row || row.sessionStatus !== 'READY') {
-      return { status: 'not_ready', sessionStatus: row?.sessionStatus ?? 'missing' };
+    const session = await this.sessions.findById(sessionId);
+    if (!session || session.status !== 'READY') {
+      return { status: 'not_ready', sessionStatus: session?.status ?? 'missing' };
     }
-    return { status: 'ready', snapshot: row.snapshot };
+    const snapshot = await this.snapshots.findBySessionId(sessionId);
+    return { status: 'ready', snapshot };
   }
 
   public async saveWorkspaceSnapshot(

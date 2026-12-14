@@ -996,7 +996,7 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
     expect(activated1.replacedSandbox).toBeNull();
     expect(activated1.snapshot?.archiveBytes.toString()).toBe('initial-tar');
 
-    // Single-statement LEFT JOIN reads return consistent ready state, active sandbox, and snapshot
+    // Repository-backed read helpers return consistent ready state, active sandbox, and snapshot
     const readyActive = await coordinator.getReadySessionActiveSandbox('sess_sb');
     expect(readyActive.status).toBe('ready');
     if (readyActive.status === 'ready') {
@@ -1213,7 +1213,7 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
     expect(await sandboxes.listReclaiming()).toEqual([]);
   });
 
-  it('reads single-statement MVCC turn execution state across lifecycle transitions and fences recordApprovalOutcome by turnNodeId', async () => {
+  it('reads repository-backed turn execution state across lifecycle transitions and fences recordApprovalOutcome by turnNodeId', async () => {
     const { coordinator, contextEntries } = await createTestHarness();
 
     expect(
