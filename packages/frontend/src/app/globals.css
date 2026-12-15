@@ -1,0 +1,57 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 222 47% 6%;
+    --foreground: 214 32% 93%;
+    --card: 222 40% 9%;
+    --card-foreground: 214 32% 93%;
+    --popover: 222 42% 8%;
+    --popover-foreground: 214 32% 93%;
+    --primary: 199 89% 55%;
+    --primary-foreground: 222 47% 7%;
+    --secondary: 220 30% 15%;
+    --secondary-foreground: 214 32% 91%;
+    --muted: 221 28% 13%;
+    --muted-foreground: 215 20% 62%;
+    --accent: 219 32% 18%;
+    --accent-foreground: 214 32% 95%;
+    --destructive: 350 84% 58%;
+    --destructive-foreground: 210 40% 98%;
+    --border: 219 30% 18%;
+    --input: 219 30% 18%;
+    --ring: 199 89% 55%;
+    --radius: 0.5rem;
+  }
+
+  * {
+    @apply border-border;
+  }
+
+  html,
+  body {
+    height: 100%;
+    @apply bg-background text-foreground antialiased;
+  }
+}
+
+/* Subtle dark IDE scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: hsl(219 25% 22%);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: hsl(219 25% 32%);
+}
