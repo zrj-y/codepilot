@@ -230,7 +230,8 @@ export interface ApprovalRequiredPayload {
 export interface SessionErrorPayload {
   message: string;
   code?: string;
-  circuitBreakerNodeId?: string;
+  nodeId?: string;
+  taskId?: string;
   consecutiveFailures?: number;
   maxConsecutiveFailures?: number;
   command?: string;
