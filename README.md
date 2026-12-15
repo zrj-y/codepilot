@@ -2,89 +2,62 @@
 
 **云端自主编码 Agent 与安全隔离沙盒全栈平台（Autonomous Coding Agent & Hardened Sandbox Platform）**
 
-CodePilot 是一个基于 **[Pi Agent Harness](https://github.com/earendil-works/pi)** 定制的**无状态多副本 Coding Agent 全栈研发平台**，聚焦高壁垒的自主编码安全闭环：
+CodePilot 是一个基于 **[Pi Agent Harness](https://github.com/earendil-works/pi)** 定制的**无状态多副本 Coding Agent 全栈研发平台**，聚焦安全可控的自主编码闭环：
 
 > **需求解析 → 隔离沙盒编码 → 单测自动 Debug 循环 → Monaco 实时 Diff 审查 → 持久化高危审批 → GitHub PR 交付**
 
 ---
 
-## 核心架构与工程亮点
+## 核心功能与特性
 
-### 1. 彻底无状态多副本架构与 PostgreSQL 强一致状态机
-后端进程**零内存容器缓存、零进程内审批挂起、零漂移本地计时器**，任意副本可随时无缝接管重连、审批回调与容器回收：
-* **单向分层架构**：`Fastify Gateway (server.ts)` → `CodePilotSessionManager` → `TurnExecutor` / `SandboxManager` / `SandboxReaper` → `TaskCoordinator` → 纯单表 Drizzle Repositories + `ContextManager`。
-* **单聚合根行锁防死锁**：所有跨表状态变更统一收敛到 `TaskCoordinator.withLockedSession`，第一步固定对 `sessions` 根行加排他锁（`SELECT ... FOR UPDATE`），消除多表交叉写锁死锁。
-* **数据库不变量约束**：通过 PostgreSQL 部分唯一索引（`uq_sandboxes_one_active_per_session`、`uq_tasks_one_active_per_session`）从存储层强制保证同一会话至多一个活跃沙盒与一个活跃任务。
-* **写围栏与提交歧义对账**：所有检查点与终态提交均校验 `(active_task_id, current_node_id)` 归属权；`TurnExecutor.commitOrReconcile` 在 DB 提交遇到网络抖动时反查持久化状态，确保 **PostgreSQL 与 SSE 终态事件绝不分裂**。
-* **宕机孤儿任务恢复**：借助排他 Redis 会话锁证明集群中无存活 Worker，自动将崩溃副本遗留的孤儿 `RUNNING` 任务收敛为 `FAILED`，同时严格保护 `WAITING` 状态的审批与熔断节点。
-
-### 2. 零外部 SDK 依赖的纵深防御沙盒（DooD + gVisor + 内存 Tar 流）
-* **DooD（兄弟容器）拓扑**：基于 `dockerode` 自建沙盒，避免 `--privileged` 特权 DinD 嵌套损耗；自动适配本地 Windows 命名管道 (`//./pipe/docker_engine`) / Unix Socket (`/var/run/docker.sock`)，生产环境配置 `DOCKER_HOST` + mTLS 即可调度独立沙盒执行机，实现控制面与执行面物理隔离。
-* **生产 Fail-Closed 安全门禁**：当 `NODE_ENV=production` 且 `SANDBOX_RUNTIME=runsc` 时，启动阶段强制校验 `docker.info().Runtimes` 必须存在 gVisor (`runsc`)，缺失则直接致命退出，绝不静默降级到 `runc`。
-* **Cgroups 与防逃逸加固**：单容器硬限制 `512MiB` 内存（禁用 Swap）、`1 vCPU`、`PidsLimit: 64`（防 Fork 炸弹）、`CapDrop: ['ALL']`、`no-new-privileges:true`、`NetworkMode: 'none'`（彻底断网杜绝代码外泄与 SSRF），并以非 root 用户（UID/GID 1000）运行。
-* **离线沙盒与外网能力隔离**：代码修改与单测在断网容器内执行；GitHub 仓库读取与 PR 创建通过宿主侧 **GitHub MCP (`@modelcontextprotocol/sdk`)** 代理，所有远程写操作强制进入高危审批流。
-* **纯内存 Tar 流与两阶段容器回收**：弃用宿主机 Bind Mount，基于 `tar-stream` 封装 `putArchive` / `getArchive` 实现文件读写、变更 Diff 提取与 `≤ 20MiB` 流式工作区快照。容器回收走 `ACTIVE → RECLAIMING → DESTROYED` 两阶段状态机；对于已意外退出的 `stopped` 容器亦在销毁前 Fail-Closed 抢救 `/workspace` 快照落 PG `BYTEA`，由防重入的 `SandboxReaper`（链式 `setTimeout` + 随机 Jitter + 优雅停机排空）驱动多副本协同清理。
-
-### 3. 持久化 Human-in-the-Loop 审批、单测熔断与上下文树治理
-* **非内存挂起的持久化审批**：`security-ext.ts` 拦截高危操作（`rm -rf`、`.git` 目录篡改、`git push`、GitHub MCP 远程写/PR 工具）时，**绝不在进程内 `await Promise`**，而是导出 `/workspace` 快照与审批节点原子落库，立即以 `{ block: true, terminate: true }` 结束当前 Run（并包装 `finishTurn` 处理混合工具批次），释放会话锁与内存。
-* **确定性防篡改恢复**：任意时刻、任意副本收到人工审批后，通过 SQL 原子抢占（重复提交返回 `409 Conflict`）；若原容器已超 15 分钟闲置回收，则自动拉起新容器并从 PG `BYTEA` 还原 `/workspace`；`APPROVE` 严格按数据库存证的 `toolName + toolArgs` 确定性执行（防止 LLM 二次生成篡改参数），`REJECT` 则注入拒绝原因触发 Agent 修正。
-* **树状上下文 `toolCall ↔ toolResult` 修复**：`ContextManager` 在 PostgreSQL 持久化 Pi `SessionEntry` 树，恢复审批时通过 append-only 分支重写（`branch()`）精准替换 `WAITING_APPROVAL` 占位符及同批次跳过兄弟工具占位符；内置 60%/40% 头尾安全截断（保护 UTF-16 代理对与 PG JSONB 合法性）、静态 System Prompt 前缀（保护 Prompt Caching）与活跃叶路径 `compaction` 裁剪。
-* **单测死循环熔断器**：`TestCircuitBreaker` 自动识别 `pytest` / `vitest` / `jest` / `go test` / `cargo test` 等单测指令，连续失败 5 轮自动触发熔断挂起并落库为 `CIRCUIT_BREAKER` 节点，支持人工给出指导意见后 `RESUME` 或 `ABORT`。
-
-### 4. 高并发无状态 SSE 与 Redis 固定双连接推流
-详见专题架构文档：[docs/sse-and-redis-architecture.md](docs/sse-and-redis-architecture.md)。
-* **全环境强依赖 Fail-Fast**：启动阶段依次通过 Sandbox Runtime、PostgreSQL、Redis 三重门禁，杜绝运行期“内存降级”导致的 `eventId` 回退丢事件、并发锁失效与多副本脑裂。
-* **每实例固定 2 条 Redis 连接**：
-  * 连接 1（共享非阻塞命令连接）：执行 `INCR`、`XADD MAXLEN ~ 500` 近似裁剪滑窗写入、非阻塞 `XRANGE` 补漏与 `redlock-universal` 自动续期分布式锁。
-  * 连接 2（共享精准订阅连接）：按本地活跃 SSE 引用计数执行精确频道 `SUBSCRIBE` / `UNSUBSCRIBE`（Redis Cluster 可无缝切换为 Redis 7 `SSUBSCRIBE`），彻底避免 `XREAD BLOCK` 占连接与 `PSUBSCRIBE *` 多副本广播风暴；99.9% 正常路径下零 Redis 回查直推前端。
-* **慢客户端背压与优雅停机**：Fastify SSE 网关提供 15s `:ping` 心跳保活（背压时自动跳过）、`rawRes.write()` 返回 `false` 时的 `drain` 等待与 30s 超时熔断保护，以及 `preClose` / `SIGINT` / `SIGTERM` 顺序排空。
-
-### 5. 左右分栏云端 IDE 工作台（Next.js 15 + React 19）
-* **交互式研发工作台**：可拖拽调节比例的双栏布局，支持移动端 Tab 切换与浏览器刷新后基于 URL / `localStorage` 的会话完整水合恢复。
-* **流式对话与人工介入 (`ChatStream`)**：支持思考链（`thought_delta`）折叠、工具调用时间线、高危操作审批卡片（批准 / 拒绝并附理由）与单测熔断恢复卡片。
-* **Monaco 并排代码对比 (`CodeDiffViewer`)**：基于 `@monaco-editor/react` 展示沙盒文件实时 Diff 与只读工作区文件浏览器。
-* **实时沙盒终端 (`TerminalPanel`)**：流式展示 `stdout` / `stderr` 单测输出与执行日志。
-* **可靠 SSE 客户端 Hook (`useAgentStream`)**：支持 `Last-Event-ID` 断点续传、指数退避重连与完整事件归约。
+* **自主编码与单测闭环**：支持基于初始文件或 GitHub 仓库创建研发会话，Agent 在隔离环境内完成代码读写、终端执行与单测迭代验证；内置连续单测失败熔断机制，防止死循环并支持人工指导后恢复或中止。
+* **安全隔离沙盒（DooD + gVisor）**：零外部云沙盒 SDK 依赖，基于 Docker 兄弟容器隔离；兼容本地开发与生产独立执行机（`DOCKER_HOST` + mTLS），支持生产环境 gVisor (`runsc`) 强校验门禁、Cgroups 资源封顶（CPU/内存/PID）、非 root 彻底断网执行、纯内存 Tar 流文件传输、工作区快照持久化及闲置容器自动回收与冷恢复。
+* **持久化人工审批（Human-in-the-Loop）**：自动拦截高危命令与远程写操作（如破坏性删除、`.git` 修改、`git push`、GitHub PR/合并等），将审批状态与工作区快照落库后立即释放运行资源；支持任意时间跨副本恢复，批准后按存证参数确定性执行，拒绝后携带理由驱动 Agent 修正。
+* **树状上下文与多模型接入**：基于 Pi Agent Harness 维护持久化树状会话上下文，支持分支管理、自动摘要压缩（Compaction）、工具输出截断与 Prompt Caching 友好前缀；原生兼容 Anthropic、OpenAI 及自定义 OpenAI-compatible 模型网关。
+* **GitHub MCP 代码托管集成**：代码执行严格限制在断网沙盒内，仓库读取与 PR 创建通过宿主侧 GitHub MCP 代理完成，实现执行环境与外网权限的清晰隔离。
+* **无状态多副本与高可靠 SSE**：后端副本无状态水平扩展，PostgreSQL 负责会话、任务、沙盒与快照持久化，Redis 负责分布式锁、Streams 事件滑窗与精准频道 Pub/Sub 跨副本实时推流；支持 `Last-Event-ID` 断线重连补发、心跳保活与慢客户端背压保护（详见 [docs/sse-and-redis-architecture.md](docs/sse-and-redis-architecture.md)）。
+* **云端双栏 IDE 工作台**：Next.js 15 + React 19 构建暗色研发工作台，提供可调分栏布局、流式对话与思考链折叠、工具调用时间线、Monaco 左右并排 Code Diff 对比、实时终端面板、审批/熔断交互卡片及页面刷新自动恢复。
+* **运维可观测与测试保障**：内置启动阶段 Fail-Fast 依赖门禁、`/health` 并发健康探测、`/metrics` Prometheus 指标暴露、优雅停机排空，以及基于 PGlite 真实数据库语义的全栈自动化测试（14 个测试套件 / 150 个用例）。
 
 ---
 
-## 系统架构图
+## 系统架构
 
 ```mermaid
 flowchart TD
     UI["Frontend Workbench<br/>(Next.js 15 · React 19 · Monaco Diff · SSE)"] --> LB["Load Balancer / Reverse Proxy"]
-    LB -->|"REST API & GET /stream"| B1["Backend Replica 1<br/>(Fastify · SessionManager · TurnExecutor · Pi SDK)"]
-    LB -->|"Stateless Routing"| B2["Backend Replica 2<br/>(Fastify · SandboxManager · SandboxReaper · TaskCoordinator)"]
+    LB -->|"REST API & SSE"| B1["Backend Replica 1<br/>(Fastify · Pi SDK · Stateless Runtime)"]
+    LB -->|"Stateless Routing"| B2["Backend Replica 2<br/>(Fastify · Pi SDK · Stateless Runtime)"]
 
-    B1 <-->|"2 Conns: XADD MAXLEN~500 / Exact SUBSCRIBE / Redlock"| Redis["Redis 7<br/>(Fail-Fast Required)"]
-    B2 <-->|"2 Conns: XADD MAXLEN~500 / Exact SUBSCRIBE / Redlock"| Redis
+    B1 <-->|"Streams · Exact Pub/Sub · Distributed Lock"| Redis["Redis 7"]
+    B2 <-->|"Streams · Exact Pub/Sub · Distributed Lock"| Redis
 
-    B1 <-->|"Row-Locked Tx: sessions / sandboxes / tasks / task_nodes / context / BYTEA snapshots"| PG["PostgreSQL 16<br/>(Single Source of Truth)"]
-    B2 <-->|"Row-Locked Tx: sessions / sandboxes / tasks / task_nodes / context / BYTEA snapshots"| PG
+    B1 <-->|"Sessions · Tasks · Context Tree · Snapshots"| PG["PostgreSQL 16"]
+    B2 <-->|"Sessions · Tasks · Context Tree · Snapshots"| PG
 
-    B1 -->|"DOCKER_HOST (Pipe / Sock / mTLS)"| Docker["Docker Engine + gVisor (runsc)"]
-    B2 -->|"DOCKER_HOST (Pipe / Sock / mTLS)"| Docker
-    Docker --> S1["Sandbox Container 1<br/>(Network: none · 512MB · 1 CPU · 64 PIDs)"]
-    Docker --> S2["Sandbox Container 2<br/>(Network: none · 512MB · 1 CPU · 64 PIDs)"]
+    B1 -->|"DOCKER_HOST (Sock / Pipe / mTLS)"| Docker["Docker Engine + gVisor (runsc)"]
+    B2 -->|"DOCKER_HOST (Sock / Pipe / mTLS)"| Docker
+    Docker --> S1["Sandbox Container 1<br/>(Offline · Resource Capped)"]
+    Docker --> S2["Sandbox Container 2<br/>(Offline · Resource Capped)"]
 
-    B1 -.->|"Host-side MCP (Write Ops Approval-Gated)"| GitHub["GitHub MCP Server"]
-    B2 -.->|"Host-side MCP (Write Ops Approval-Gated)"| GitHub
+    B1 -.->|"Host-side MCP (Approval-Gated)"| GitHub["GitHub MCP Server"]
+    B2 -.->|"Host-side MCP (Approval-Gated)"| GitHub
 ```
 
 ---
 
-## 技术栈矩阵
+## 技术栈
 
 | 架构领域 | 核心选型 | 说明 |
 | :--- | :--- | :--- |
-| **前端工作台** | Next.js 15 (App Router) + React 19 + Tailwind CSS + Lucide | 暗色 IDE 风格双栏工作台，支持拖拽分栏与刷新恢复 |
+| **前端工作台** | Next.js 15 (App Router) + React 19 + Tailwind CSS + Lucide | 暗色 IDE 双栏工作台，支持拖拽分栏与刷新恢复 |
 | **代码 Diff 视图** | `@monaco-editor/react` | 沙盒文件修改前后左右并排 Diff 与源码浏览 |
-| **后端网关与编排** | Node.js 22 + Fastify 5 + TypeScript | 非阻塞 REST / SSE 网关、背压治理与 `/metrics` 指标暴露 |
-| **Agent 核心引擎** | `@earendil-works/pi-coding-agent` (Headless SDK) | 底层推理循环、上下文摘要压缩与扩展生命周期钩子 |
-| **代码托管集成** | `@modelcontextprotocol/sdk` | 标准 GitHub MCP 客户端，在离线沙盒外安全读取仓库与提 PR |
-| **安全执行沙盒** | `dockerode` + `tar-stream` + gVisor (`runsc`) | DooD 兄弟容器隔离、Cgroups 封顶与纯内存 Tar 流文件传输 |
-| **持久化与分布式协同** | PostgreSQL 16 (`pg` + Drizzle ORM) + Redis 7 (`ioredis` + `redlock-universal`) | PG 强一致聚合根事务 + Redis Streams/精准 PubSub/自动续期锁 |
-| **可观测性与测试** | `prom-client` + Vitest + `@electric-sql/pglite` | Prometheus 集群权威指标；全栈 14 个测试套件（150 个用例）覆盖真实 PG 事务语义 |
+| **后端网关与编排** | Node.js 22 + Fastify 5 + TypeScript | REST / SSE 网关、背压治理与 `/metrics` 指标暴露 |
+| **Agent 核心引擎** | `@earendil-works/pi-coding-agent` (Headless SDK) | 推理循环、树状上下文管理与扩展生命周期钩子 |
+| **代码托管集成** | `@modelcontextprotocol/sdk` | 宿主侧 GitHub MCP 客户端，支持读取仓库与创建 PR |
+| **隔离执行沙盒** | `dockerode` + `tar-stream` + gVisor (`runsc`) | DooD 兄弟容器隔离、资源限额与内存 Tar 流文件传输 |
+| **存储与分布式协同** | PostgreSQL 16 (`pg` + Drizzle ORM) + Redis 7 (`ioredis` + `redlock-universal`) | PG 持久化状态机 + Redis Streams / 精准 PubSub / 分布式锁 |
+| **可观测性与测试** | `prom-client` + Vitest + `@electric-sql/pglite` | Prometheus 运行指标 + 全栈 14 个测试套件（150 个用例） |
 
 ---
 
@@ -93,51 +66,51 @@ flowchart TD
 ```text
 codepilot/
 ├── README.md
-├── SPEC.md                                     # 平台架构与工程开发规格书
+├── SPEC.md                                     # 平台开发规格书
 ├── docs/
-│   └── sse-and-redis-architecture.md           # Redis 底层机制、多实例 SSE 选型与开源 Agent 调研
+│   └── sse-and-redis-architecture.md           # Redis 机制与多实例 SSE 架构选型文档
 ├── .env.example                                # 环境变量配置模板
 ├── docker-compose.yml                          # 一键编排 (sandbox-builder + postgres + redis + backend + frontend)
 ├── deploy/
-│   └── Dockerfile.sandbox                      # 离线沙盒基础镜像 (Node 20 + Python 3.11 + pytest + vitest + git + rg)
+│   └── Dockerfile.sandbox                      # 离线沙盒镜像 (Node 20 + Python 3.11 + pytest + vitest + git + rg)
 └── packages/
     ├── backend/                                # Node.js + Fastify + Pi SDK 无状态后端服务
     │   ├── Dockerfile
     │   └── src/
-    │       ├── index.ts                        # 启动入口：三道 Fail-Fast 门禁、健康探测与顺序优雅停机
-    │       ├── server.ts                       # Fastify REST API、SSE 网关（心跳/背压/排空）与 /metrics
-    │       ├── session-manager.ts              # 会话编排门面、分布式锁调度与孤儿任务恢复
-    │       ├── turn-executor.ts                # Agent Turn 执行、确定性审批工具重放与提交歧义对账
-    │       ├── task-coordinator.ts             # PG sessions 聚合根行锁事务、写围栏与两阶段回收协调
-    │       ├── context-manager.ts              # Pi 会话树持久化、工具输出头尾截断与审批分支配对修复
-    │       ├── pi-agent-runner.ts              # Pi Headless SDK 集成与混合工具批次暂停治理
+    │       ├── index.ts                        # 服务启动入口、Fail-Fast 门禁、健康探测与优雅停机
+    │       ├── server.ts                       # Fastify REST API、SSE 网关与 /metrics
+    │       ├── session-manager.ts              # 会话生命周期编排与锁调度门面
+    │       ├── turn-executor.ts                # Agent Turn 执行与审批恢复编排
+    │       ├── task-coordinator.ts             # PostgreSQL 跨表状态事务协调层
+    │       ├── context-manager.ts              # 树状会话上下文持久化、裁剪与截断管理
+    │       ├── pi-agent-runner.ts              # Pi Headless SDK 运行时集成
     │       ├── session-errors.ts               # 领域异常与 HTTP 状态码映射
     │       ├── sandbox/
-    │       │   ├── docker-sandbox.ts           # HardenedDockerSandbox（DooD / Fail-Closed / Tar 流 / 快照）
-    │       │   ├── sandbox-manager.ts          # 无状态容器激活、stopped 快照抢救与两阶段回收
-    │       │   └── sandbox-reaper.ts           # 防重入后台回收调度器（链式定时 + Jitter + 排空）
+    │       │   ├── docker-sandbox.ts           # HardenedDockerSandbox（DooD / gVisor / Tar 流 / 快照）
+    │       │   ├── sandbox-manager.ts          # 无状态沙盒生命周期管理与回收
+    │       │   └── sandbox-reaper.ts           # 后台闲置沙盒定期清理调度器
     │       ├── extensions/
-    │       │   ├── sandbox-ext.ts              # Pi 扩展：重写 bash/read/write/edit 至沙盒 + 单测熔断器
-    │       │   ├── security-ext.ts             # Pi 扩展：高危命令/MCP 写操作拦截与无状态挂起
-    │       │   └── github-mcp.ts               # GitHub MCP 客户端与 Pi 工具注册扩展
+    │       │   ├── sandbox-ext.ts              # Pi 扩展：沙盒工具路由、Diff 提取与单测熔断器
+    │       │   ├── security-ext.ts             # Pi 扩展：高危操作规则扫描与审批拦截
+    │       │   └── github-mcp.ts               # GitHub MCP 客户端与工具扩展
     │       └── storage/
-    │           ├── db.ts / schema.ts           # Drizzle PG Schema（7 张表 + 部分唯一索引）
-    │           ├── redis.ts                    # 双连接 Redis 管理与 Fail-Fast 校验
-    │           ├── event-cache.ts              # Redis Streams 滑窗 + 引用计数精准 Pub/Sub
-    │           ├── session-lock.ts             # 基于 redlock-universal 的自动续期会话锁
-    │           └── repositories/               # 7 个纯单表 Drizzle Repository
-    └── frontend/                               # Next.js 15 + React 19 全栈研发工作台
+    │           ├── db.ts / schema.ts           # Drizzle PG Schema 与数据库连接
+    │           ├── redis.ts                    # 双连接 Redis 客户端管理
+    │           ├── event-cache.ts              # Redis Streams 滑窗缓存与精准 Pub/Sub
+    │           ├── session-lock.ts             # 自动续期分布式会话锁
+    │           └── repositories/               # 7 个单表 Drizzle Repository
+    └── frontend/                               # Next.js 15 + React 19 云端研发工作台
         ├── Dockerfile
         └── src/
-            ├── app/page.tsx                    # 左右可调双栏工作台主界面与刷新状态水合
+            ├── app/page.tsx                    # 可调双栏工作台主界面与刷新恢复
             ├── components/
-            │   ├── ChatStream.tsx              # 对话流、思考链折叠、工具时间线、审批与熔断交互卡片
-            │   ├── CodeDiffViewer.tsx          # Monaco Editor 并排 Code Diff 与工作区文件树
-            │   └── TerminalPanel.tsx           # 实时滚动沙盒终端与单测日志面板
+            │   ├── ChatStream.tsx              # 对话流、思考链折叠、工具时间线、审批与熔断卡片
+            │   ├── CodeDiffViewer.tsx          # Monaco Editor 并排 Code Diff 与文件树
+            │   └── TerminalPanel.tsx           # 实时滚动沙盒终端面板
             ├── hooks/
-            │   └── useAgentStream.ts           # SSE 长连接、Last-Event-ID 补发与指数退避重连 Hook
+            │   └── useAgentStream.ts           # SSE 断线重连、Last-Event-ID 补发与事件状态 Hook
             └── lib/
-                ├── api.ts                      # 强类型 CodePilot REST/SSE 客户端
+                ├── api.ts                      # 强类型 REST / SSE 客户端
                 └── types.ts                    # 前后端共享协议类型定义
 ```
 
@@ -147,7 +120,7 @@ codepilot/
 
 ### 前置条件
 * **Node.js >= 20**（推荐 Node 22）与 **pnpm >= 9**
-* **Docker Engine**（本地开发使用 Docker Desktop 即可；Linux 生产环境需安装 gVisor `runsc`）
+* **Docker Engine**（本地开发使用 Docker Desktop；Linux 生产环境需安装 gVisor `runsc`）
 * 可用的 LLM API Key（兼容 Anthropic / OpenAI 或自定义 OpenAI-compatible `LLM_BASE_URL`）
 
 ### 方式一：Docker Compose 一键启动（推荐）
@@ -182,19 +155,14 @@ cp .env.example .env
 pnpm dev
 ```
 
-### 运行测试与类型检查
+### 测试与构建
 
-后端使用 **`@electric-sql/pglite`** 在内存中执行真实的 PostgreSQL 事务、行锁与约束语义测试，无需提前启动外部数据库：
+后端测试基于 **`@electric-sql/pglite`** 在内存中运行真实 PostgreSQL 语义，无需预启外部数据库：
 
 ```bash
-# 全仓运行单元测试（Backend + Frontend）
-pnpm test
-
-# 全仓 TypeScript 严格类型检查
-pnpm typecheck
-
-# 生产构建
-pnpm build
+pnpm test       # 运行全仓单元测试（Backend + Frontend）
+pnpm typecheck  # 全仓 TypeScript 严格类型检查
+pnpm build      # 生产构建
 ```
 
 ---
@@ -205,21 +173,21 @@ pnpm build
 
 | 方法与路径 | 说明 |
 | :--- | :--- |
-| `GET /health` | 并发探活 PostgreSQL 与 Redis（带 2s 超时上限，停机期间自动返回 `503`） |
-| `GET /metrics` | 暴露 Prometheus 指标（含本实例 `codepilot_sse_connections_active` 与 PG 权威集群活跃沙盒数 `codepilot_active_sandboxes`） |
-| `POST /api/sessions` | 创建会话、拉取初始文件或 GitHub 仓库、生成初始工作区快照并启动隔离沙盒 |
-| `GET /api/sessions` | 分页列出最近会话（支持 `?limit=N`） |
-| `GET /api/sessions/:id` | 获取会话完整快照（活跃沙盒、历史消息、任务列表、待审批与熔断等待节点，用于刷新水合） |
-| `DELETE /api/sessions/:id` | 销毁会话、中止运行中任务、将关联沙盒标记 `RECLAIMING` 并异步清理容器与事件缓存 |
-| `POST /api/sessions/:id/messages` | 发送编码指令（返回 `202 Accepted`），抢占 Redis 会话锁并在后台驱动 Pi Agent Loop |
-| `GET /api/sessions/:id/stream` | 建立 SSE 长连接，支持 Header `Last-Event-ID` 或 Query `lastEventId` 增量补发与 15s 心跳 |
-| `POST /api/sessions/:id/approvals/:approvalId` | 提交人工审批决策（`APPROVE` / `REJECT` + 可选 `reason`），幂等防重（重复返回 `409`） |
-| `POST /api/sessions/:id/circuit-breakers/:nodeId` | 处理单测连续失败熔断节点（`RESUME` + 可选指导意见 / `ABORT`） |
-| `GET /api/sessions/:id/files` | 严格只读获取工作区文件（活跃容器直读；已退出或已回收容器直接从快照内存解压，不触发冷启动） |
+| `GET /health` | 并发探活 PostgreSQL 与 Redis（停机期间返回 `503`） |
+| `GET /metrics` | 暴露 Prometheus 指标（活跃 SSE 连接数、集群活跃沙盒数等） |
+| `POST /api/sessions` | 创建会话（支持初始文件字典或 GitHub 仓库 URL）并启动隔离沙盒 |
+| `GET /api/sessions` | 列出最近会话（支持 `?limit=N`） |
+| `GET /api/sessions/:id` | 获取会话详情（沙盒状态、消息历史、任务与待处理审批/熔断节点） |
+| `DELETE /api/sessions/:id` | 销毁会话、中止运行中任务并清理关联沙盒与事件缓存 |
+| `POST /api/sessions/:id/messages` | 发送编码任务指令（`202 Accepted`），异步驱动 Agent 执行 |
+| `GET /api/sessions/:id/stream` | 建立 SSE 长连接，支持 `Last-Event-ID` 断点续传与心跳保活 |
+| `POST /api/sessions/:id/approvals/:approvalId` | 提交高危操作审批决策（`APPROVE` / `REJECT`） |
+| `POST /api/sessions/:id/circuit-breakers/:nodeId` | 处理单测失败熔断节点（`RESUME` / `ABORT`） |
+| `GET /api/sessions/:id/files` | 只读获取工作区文件（支持活跃容器与快照读取） |
 
 ### SSE 多路复用事件信封
 
-每条 SSE 事件遵循统一信封结构（`id: <eventId>` / `event: <type>` / `data: <json>`）：
+每条 SSE 事件遵循统一信封格式（`id: <eventId>` / `event: <type>` / `data: <json>`）：
 
 ```json
 {
@@ -237,27 +205,27 @@ pnpm build
 
 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `NODE_ENV` | `development` | 运行环境；设为 `production` 时默认启用 `runsc` 并激活 Fail-Closed 安全门禁 |
+| `NODE_ENV` | `development` | 运行环境；设为 `production` 时默认启用 `runsc` 并激活安全门禁 |
 | `HOST` / `PORT` | `0.0.0.0` / `8000` | 后端监听地址与端口 |
-| `DATABASE_URL` | `postgres://codepilot:codepilot@localhost:5432/codepilot` | PostgreSQL 16 连接串（强依赖，Fail-Fast） |
-| `REDIS_URL` | `redis://localhost:6379` | Redis 7 连接串（强依赖，Fail-Fast，无内存降级） |
+| `DATABASE_URL` | `postgres://codepilot:codepilot@localhost:5432/codepilot` | PostgreSQL 16 连接串（强依赖） |
+| `REDIS_URL` | `redis://localhost:6379` | Redis 7 连接串（强依赖） |
 | `LLM_API_KEY` | - | 大模型 API Key |
 | `LLM_BASE_URL` | - | 可选：自定义 OpenAI-compatible 网关地址 |
 | `LLM_MODEL` | - | 可选：指定模型（如 `anthropic/claude-sonnet-4-20250514`、`gpt-4o` 等） |
 | `GITHUB_TOKEN` | - | 可选：GitHub PAT，供宿主侧 GitHub MCP 读取仓库与创建 PR |
 | `SANDBOX_IMAGE` | `codepilot-sandbox:latest` | 沙盒容器镜像名 |
-| `SANDBOX_RUNTIME` | 开发 `runc` / 生产 `runsc` | Docker 运行时；Linux 生产环境强制推荐 gVisor (`runsc`) |
+| `SANDBOX_RUNTIME` | 开发 `runc` / 生产 `runsc` | Docker 运行时；Linux 生产环境推荐使用 gVisor (`runsc`) |
 | `DOCKER_HOST` | 自动探测本机管道/Socket | 可选：远程沙盒执行机地址（配合 `DOCKER_CERT_PATH` / `DOCKER_TLS_VERIFY=1` 开启 mTLS） |
 | `CORS_ORIGIN` | `*` | 允许的前端 Origin（逗号分隔列表或 `*`） |
-| `SSE_HEARTBEAT_MS` | `15000` | SSE 心跳注释帧发送间隔（ms） |
+| `SSE_HEARTBEAT_MS` | `15000` | SSE 心跳帧发送间隔（ms） |
 | `SANDBOX_IDLE_TIMEOUT_MS` | `900000` (15m) | 沙盒闲置回收阈值（ms） |
-| `SANDBOX_REAPER_INTERVAL_MS` / `SANDBOX_REAPER_JITTER_MS` | `60000` / `5000` | 后台回收器周期与防惊群随机抖动（ms） |
-| `SHUTDOWN_TIMEOUT_MS` | `30000` | 收到 `SIGINT`/`SIGTERM` 后的优雅停机硬超时（ms） |
+| `SANDBOX_REAPER_INTERVAL_MS` / `SANDBOX_REAPER_JITTER_MS` | `60000` / `5000` | 后台回收器周期与随机抖动（ms） |
+| `SHUTDOWN_TIMEOUT_MS` | `30000` | 收到 `SIGINT`/`SIGTERM` 后的优雅停机超时（ms） |
 | `NEXT_PUBLIC_API_URL` | `http://localhost:8000` | 前端访问后端的 API 基地址 |
 
 ---
 
-## 架构与设计文档
+## 设计文档
 
-* **[SPEC.md](SPEC.md)**：平台开发规格书、DooD 拓扑设计与模块工程规范
-* **[docs/sse-and-redis-architecture.md](docs/sse-and-redis-architecture.md)**：Redis 底层机制、十万级并发 SSE 三大方案定量对比、主流开源 Agent 调研及向 Centrifugo / NATS JetStream 演进路径
+* **[SPEC.md](SPEC.md)**：平台开发规格书与模块工程规范
+* **[docs/sse-and-redis-architecture.md](docs/sse-and-redis-architecture.md)**：Redis 底层机制、多实例 SSE 架构选型与开源 Agent 实践调研
