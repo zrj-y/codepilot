@@ -6,6 +6,8 @@ CodePilot 是一个基于 **[Pi Agent Harness](https://github.com/earendil-works
 
 > **需求解析 → 隔离沙盒编码 → 单测自动 Debug 循环 → Monaco 实时 Diff 审查 → 持久化高危审批 → GitHub PR 交付**
 
+![CodePilot 云端双栏 IDE 工作台运行效果](docs/images/workbench-demo.jpg)
+
 ---
 
 ## 核心功能与特性
@@ -134,9 +136,9 @@ docker compose up --build
 ```
 
 启动完成后访问：
-* 前端研发工作台：`http://localhost:3000`
-* 后端健康检查：`http://localhost:8000/health`
-* Prometheus 指标：`http://localhost:8000/metrics`
+* 前端研发工作台：`http://127.0.0.1:3000`
+* 后端健康检查：`http://127.0.0.1:8000/health`
+* Prometheus 指标：`http://127.0.0.1:8000/metrics`
 
 ### 方式二：本地开发与测试
 
