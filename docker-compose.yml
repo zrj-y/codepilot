@@ -17,12 +17,13 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-codepilot}
       POSTGRES_DB: ${POSTGRES_DB:-codepilot}
     volumes:
-      - ./data/postgres:/var/lib/postgresql/data
+      - postgres_data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-codepilot} -d ${POSTGRES_DB:-codepilot}"]
       interval: 5s
       timeout: 3s
       retries: 5
+      start_period: 30s
 
   redis:
     image: redis:7-alpine
@@ -77,3 +78,6 @@ services:
       NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
     depends_on:
       - backend
+
+volumes:
+  postgres_data:
