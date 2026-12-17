@@ -70,7 +70,8 @@ codepilot/
 ├── README.md
 ├── SPEC.md                                     # 平台开发规格书
 ├── docs/
-│   └── sse-and-redis-architecture.md           # Redis 机制与多实例 SSE 架构选型文档
+│   ├── sse-and-redis-architecture.md           # Redis 机制与多实例 SSE 架构选型文档
+│   └── tool-crash-recovery-and-durable-research.md  # 多工具调用中断、崩溃恢复与开源 Durable 方案调研
 ├── .env.example                                # 环境变量配置模板
 ├── docker-compose.yml                          # 一键编排 (sandbox-builder + postgres + redis + backend + frontend)
 ├── deploy/
