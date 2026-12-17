@@ -9,6 +9,7 @@ export {
   sessions,
   taskNodes,
   tasks,
+  toolCalls,
   workspaceSnapshots,
 } from './schema.js';
 export { ContextEntryRepository, type InsertContextEntryInput } from './repositories/context-entry-repo.js';
@@ -25,6 +26,11 @@ export {
   type ResolveWaitingNodeResult,
 } from './repositories/task-node-repo.js';
 export { TaskRepository, type InsertTaskInput } from './repositories/task-repo.js';
+export {
+  ToolCallRepository,
+  type CompleteToolCallRepoInput,
+  type InsertPendingToolCallInput,
+} from './repositories/tool-call-repo.js';
 export {
   DEFAULT_REDIS_URL,
   RedisConnection,
@@ -67,5 +73,7 @@ export type {
   TaskNodeType,
   TaskRecord,
   TaskStatus,
+  ToolCallRecord,
+  ToolCallStatus,
   WorkspaceSnapshotRecord,
 } from './types.js';

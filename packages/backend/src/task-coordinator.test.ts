@@ -2,7 +2,11 @@ import { PGlite } from '@electric-sql/pglite';
 import { SessionManager as PiSessionManager } from '@earendil-works/pi-coding-agent';
 import { drizzle } from 'drizzle-orm/pglite';
 import { afterEach, describe, expect, it } from 'vitest';
-import { ApprovalToolCallPairingError, ContextManager } from './context-manager.js';
+import {
+  ApprovalToolCallPairingError,
+  ContextManager,
+  INTERRUPTED_TOOL_RESULT_TEXT,
+} from './context-manager.js';
 import {
   ContextEntryRepository,
   Database,
@@ -1351,5 +1355,122 @@ describe('TaskCoordinator (PostgreSQL transactions via PGlite)', () => {
       turnNodeStatus: 'FAILED',
       turnNodeReason: 'upstream timeout',
     });
+  });
+
+  it('fences fine-grained tool_calls transitions and marks stale running/pending tool_calls interrupted on orphan recovery', async () => {
+    const { coordinator } = await createTestHarness();
+
+    await coordinator.createSession({ id: 'sess_tc', now: 1_000 });
+    await coordinator.activateSandbox({ sessionId: 'sess_tc', sandboxId: 'ctr_tc', now: 1_100 });
+    await coordinator.startUserTurn({
+      sessionId: 'sess_tc',
+      taskId: 'task_tc',
+      turnNodeId: 'turn_tc',
+      messageId: 'msg_tc',
+      content: 'edit and search',
+      now: 1_200,
+    });
+
+    const pi = PiSessionManager.inMemory('/workspace', { id: 'sess_tc' });
+    pi.appendMessage({ role: 'user', content: 'edit and search', timestamp: 1_200 });
+    const astId = pi.appendMessage({
+      role: 'assistant',
+      content: [
+        { type: 'toolCall', id: 'tc_1', name: 'edit', arguments: { path: 'a.ts' } },
+        { type: 'toolCall', id: 'tc_2', name: 'bash', arguments: { command: 'rg foo' } },
+      ],
+      api: 'openai-completions',
+      provider: 'openai',
+      model: 'gpt-4o',
+      usage: {
+        input: 1,
+        output: 1,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 2,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: 'toolUse',
+      timestamp: 1_250,
+    });
+
+    // Fenced against wrong turnNodeId
+    await expect(
+      coordinator.recordAssistantToolCallsPending({
+        sessionId: 'sess_tc',
+        taskId: 'task_tc',
+        turnNodeId: 'wrong_turn',
+        piDelta: { piSessionManager: pi, committedEntryIds: [] },
+        assistantEntryId: astId,
+        toolCalls: [{ toolCallId: 'tc_1', toolName: 'edit', args: { path: 'a.ts' } }],
+        now: 1_260,
+      })
+    ).rejects.toThrow(TaskStateTransitionError);
+
+    // Valid transition: pending -> running -> completed for tc_1; pending -> running for tc_2
+    const pendingRes = await coordinator.recordAssistantToolCallsPending({
+      sessionId: 'sess_tc',
+      taskId: 'task_tc',
+      turnNodeId: 'turn_tc',
+      piDelta: { piSessionManager: pi, committedEntryIds: [] },
+      assistantEntryId: astId,
+      toolCalls: [
+        { toolCallId: 'tc_1', toolName: 'edit', args: { path: 'a.ts' } },
+        { toolCallId: 'tc_2', toolName: 'bash', args: { command: 'rg foo' } },
+      ],
+      now: 1_260,
+    });
+    expect(pendingRes.persistedContextEntries).toHaveLength(2);
+    expect(pendingRes.toolCalls.map((r) => r.status)).toEqual(['pending', 'pending']);
+
+    const running1 = await coordinator.markToolCallRunning({
+      sessionId: 'sess_tc',
+      taskId: 'task_tc',
+      turnNodeId: 'turn_tc',
+      assistantEntryId: astId,
+      toolCallId: 'tc_1',
+      now: 1_270,
+    });
+    expect(running1?.status).toBe('running');
+
+    const completed1 = await coordinator.completeToolCall({
+      sessionId: 'sess_tc',
+      taskId: 'task_tc',
+      turnNodeId: 'turn_tc',
+      assistantEntryId: astId,
+      toolCallId: 'tc_1',
+      status: 'completed',
+      resultContent: [{ type: 'text', text: 'Edited a.ts' }],
+      resultDetails: null,
+      isError: false,
+      interrupted: false,
+      errorMessage: null,
+      durationMs: 10,
+      now: 1_280,
+    });
+    expect(completed1?.status).toBe('completed');
+
+    await coordinator.markToolCallRunning({
+      sessionId: 'sess_tc',
+      taskId: 'task_tc',
+      turnNodeId: 'turn_tc',
+      assistantEntryId: astId,
+      toolCallId: 'tc_2',
+      now: 1_285,
+    });
+
+    // Simulate hard crash & orphan recovery: tc_2 is marked error(interrupted), tc_1 stays completed
+    const recovered = await coordinator.recoverOrphanedRunningTask('sess_tc', 'Worker SIGKILL', 1_500);
+    expect(recovered?.task.status).toBe('FAILED');
+
+    const allCalls = await coordinator.listToolCallsBySession('sess_tc');
+    const row1 = allCalls.find((r) => r.toolCallId === 'tc_1');
+    const row2 = allCalls.find((r) => r.toolCallId === 'tc_2');
+    expect(row1?.status).toBe('completed');
+    expect(row1?.interrupted).toBe(false);
+    expect(row2?.status).toBe('error');
+    expect(row2?.isError).toBe(true);
+    expect(row2?.interrupted).toBe(true);
+    expect(row2?.errorMessage).toBe(INTERRUPTED_TOOL_RESULT_TEXT);
   });
 });

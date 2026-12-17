@@ -13,9 +13,13 @@ import {
   type ToolResultEvent,
 } from '@earendil-works/pi-coding-agent';
 import {
+  BUILTIN_PI_TOOL_NAMES,
   DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+  INTERRUPTED_TOOL_RESULT_TEXT,
   extractToolResultText,
+  truncateToolDetails,
   truncateToolOutput,
+  truncateToolResultContent,
   type ContextManager,
 } from './context-manager.js';
 import {
@@ -35,8 +39,12 @@ import {
   type SecurityRule,
 } from './extensions/security-ext.js';
 import { WORKSPACE_ROOT } from './sandbox/docker-sandbox.js';
-import type { SessionContextEntryRecord, SseEventType } from './storage/index.js';
-import type { PiDeltaEntriesInput } from './task-coordinator.js';
+import type {
+  SessionContextEntryRecord,
+  SseEventType,
+  ToolCallStatus,
+} from './storage/index.js';
+import type { PendingToolCallSpec, PiDeltaEntriesInput } from './task-coordinator.js';
 
 export type PiStreamFn = AgentSession['agent']['streamFunction'];
 export type PiModel = NonNullable<CreateAgentSessionOptions['model']>;
@@ -61,6 +69,32 @@ export interface PiAgentRunnerConfig {
   streamFn?: PiStreamFn;
 }
 
+export interface ToolCallLifecycleHooks {
+  onAssistantToolCallsPending: (input: {
+    piDelta: PiDeltaEntriesInput;
+    assistantEntryId: string;
+    toolCalls: readonly PendingToolCallSpec[];
+  }) => Promise<SessionContextEntryRecord[]>;
+  onToolCallRunning: (input: {
+    assistantEntryId: string;
+    toolCallId: string;
+  }) => Promise<void>;
+  onToolCallCompleted: (input: {
+    assistantEntryId: string;
+    toolCallId: string;
+    status: 'completed' | 'error';
+    resultContent: Array<Record<string, unknown>> | null;
+    resultDetails: unknown | null;
+    isError: boolean;
+    interrupted: boolean;
+    errorMessage: string | null;
+    durationMs: number | null;
+  }) => Promise<void>;
+  onInterruptPendingToolCalls: (input: {
+    errorMessage: string;
+  }) => Promise<void>;
+}
+
 export interface AgentRunContext {
   sessionId: string;
   prompt: string;
@@ -76,6 +110,11 @@ export interface AgentRunContext {
    * so PostgreSQL can enforce `(active_task_id, current_node_id)` ownership before writing.
    */
   onPersistCheckpoint?: (piDelta: PiDeltaEntriesInput) => Promise<SessionContextEntryRecord[]>;
+  /**
+   * Optional fenced per-tool lifecycle hooks (`pending` -> `running` -> `completed` | `error`
+   * + graceful interruption cleanup). When omitted, falls back to direct `ContextManager` repos.
+   */
+  onToolLifecycle?: ToolCallLifecycleHooks;
   onTestRound?: (event: TestRoundEvent) => void;
   onCircuitBreakerTripped?: (
     event: CircuitBreakerEvent
@@ -241,6 +280,73 @@ function extractAssistantMessageText(message: { content?: unknown }): string {
     .join('');
 }
 
+function extractAssistantToolCalls(content: unknown): PendingToolCallSpec[] {
+  if (!Array.isArray(content)) {
+    return [];
+  }
+  const calls: PendingToolCallSpec[] = [];
+  for (const block of content) {
+    if (
+      block &&
+      typeof block === 'object' &&
+      (block as { type?: unknown }).type === 'toolCall' &&
+      typeof (block as { id?: unknown }).id === 'string' &&
+      typeof (block as { name?: unknown }).name === 'string'
+    ) {
+      const rawArgs = (block as { arguments?: unknown }).arguments;
+      calls.push({
+        toolCallId: (block as { id: string }).id,
+        toolName: (block as { name: string }).name,
+        args:
+          rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
+            ? ({ ...(rawArgs as Record<string, unknown>) })
+            : {},
+      });
+    }
+  }
+  return calls;
+}
+
+function normalizeToolResultForPersistence(
+  toolName: string,
+  result: unknown,
+  maxOutputChars: number,
+  maxDetailsChars: number
+): {
+  content: Array<Record<string, unknown>>;
+  details: unknown | null;
+  rawText: string;
+} {
+  let contentBlocks: ToolResultEvent['content'];
+  let rawDetails: unknown = null;
+
+  if (result && typeof result === 'object') {
+    const obj = result as { content?: unknown; details?: unknown };
+    if (Array.isArray(obj.content)) {
+      contentBlocks = obj.content as ToolResultEvent['content'];
+    } else {
+      contentBlocks = [{ type: 'text', text: formatToolResultForSse(result, maxOutputChars) }];
+    }
+    rawDetails = obj.details ?? null;
+  } else if (result === undefined || result === null) {
+    contentBlocks = [{ type: 'text', text: '' }];
+  } else {
+    contentBlocks = [{ type: 'text', text: formatToolResultForSse(result, maxOutputChars) }];
+  }
+
+  const boundedContent = truncateToolResultContent(contentBlocks, maxOutputChars).content;
+  const boundedDetails = BUILTIN_PI_TOOL_NAMES.has(toolName)
+    ? rawDetails
+    : truncateToolDetails(rawDetails, maxDetailsChars).details;
+  const rawText = extractToolResultText(boundedContent, maxOutputChars);
+
+  return {
+    content: boundedContent as unknown as Array<Record<string, unknown>>,
+    details: boundedDetails ?? null,
+    rawText,
+  };
+}
+
 /**
  * Builds an `AgentRunner` backed by `@earendil-works/pi-coding-agent` headless SDK.
  *
@@ -310,8 +416,17 @@ export function createPiAgentRunner(config: PiAgentRunnerConfig = {}): AgentRunn
 
     const committedEntryIds = new Set<string>(loadedEntryIds);
     let checkpointMutex: Promise<void> = Promise.resolve();
-    const syncDelta = (): Promise<void> => {
-      const run = checkpointMutex.then(async () => {
+    const runSerializedCheckpoint = <T>(fn: () => Promise<T>): Promise<T> => {
+      const run = checkpointMutex.then(fn);
+      checkpointMutex = run.then(
+        () => {},
+        () => {}
+      );
+      return run;
+    };
+
+    const syncDelta = (): Promise<void> =>
+      runSerializedCheckpoint(async () => {
         const deltaInput: PiDeltaEntriesInput = {
           piSessionManager,
           committedEntryIds: Array.from(committedEntryIds),
@@ -327,11 +442,105 @@ export function createPiAgentRunner(config: PiAgentRunnerConfig = {}): AgentRunn
           committedEntryIds.add(record.entryId);
         }
       });
-      checkpointMutex = run.then(
-        () => {},
-        () => {}
-      );
-      return run;
+
+    const maxPersistOutputChars = ctx.contextManager.getMaxToolOutputChars();
+    const maxPersistDetailsChars = ctx.contextManager.getMaxToolDetailsChars();
+    const fallbackToolCallRepo = ctx.contextManager.getToolCallRepo();
+
+    interface TrackedToolCallState {
+      assistantEntryId: string;
+      toolName: string;
+      status: ToolCallStatus;
+      isError?: boolean;
+      resultContent?: Array<Record<string, unknown>>;
+      resultDetails?: unknown;
+      durationMs?: number | null;
+      interrupted?: boolean;
+    }
+
+    const persistedAssistantEntries = new Set<string>();
+    const trackedToolCalls = new Map<string, TrackedToolCallState>();
+
+    const findAssistantEntryForToolCall = (
+      toolCallId: string
+    ): { entryId: string; toolCalls: PendingToolCallSpec[] } | null => {
+      const branch = piSessionManager.getBranch();
+      for (let i = branch.length - 1; i >= 0; i -= 1) {
+        const entry = branch[i];
+        if (entry.type === 'message' && entry.message.role === 'assistant') {
+          const calls = extractAssistantToolCalls(entry.message.content);
+          if (calls.some((tc) => tc.toolCallId === toolCallId)) {
+            return { entryId: entry.id, toolCalls: calls };
+          }
+        }
+      }
+      return null;
+    };
+
+    const ensureAssistantToolCallsPending = async (toolCallId: string): Promise<string | null> => {
+      const existing = trackedToolCalls.get(toolCallId);
+      if (existing) {
+        return existing.assistantEntryId;
+      }
+
+      const found = findAssistantEntryForToolCall(toolCallId);
+      if (!found) {
+        return null;
+      }
+
+      if (!persistedAssistantEntries.has(found.entryId)) {
+        await runSerializedCheckpoint(async () => {
+          if (persistedAssistantEntries.has(found.entryId)) {
+            return;
+          }
+          const deltaInput: PiDeltaEntriesInput = {
+            piSessionManager,
+            committedEntryIds: Array.from(committedEntryIds),
+          };
+          let persisted: SessionContextEntryRecord[];
+          if (ctx.onToolLifecycle) {
+            persisted = await ctx.onToolLifecycle.onAssistantToolCallsPending({
+              piDelta: deltaInput,
+              assistantEntryId: found.entryId,
+              toolCalls: found.toolCalls,
+            });
+          } else {
+            persisted = ctx.onPersistCheckpoint
+              ? await ctx.onPersistCheckpoint(deltaInput)
+              : await ctx.contextManager.persistDeltaEntries(
+                  ctx.sessionId,
+                  deltaInput.piSessionManager,
+                  deltaInput.committedEntryIds
+                );
+            if (fallbackToolCallRepo) {
+              for (const tc of found.toolCalls) {
+                await fallbackToolCallRepo.insertPendingIgnoreConflict({
+                  sessionId: ctx.sessionId,
+                  assistantEntryId: found.entryId,
+                  toolCallId: tc.toolCallId,
+                  toolName: tc.toolName,
+                  args: tc.args,
+                });
+              }
+            }
+          }
+          for (const record of persisted) {
+            committedEntryIds.add(record.entryId);
+          }
+          persistedAssistantEntries.add(found.entryId);
+          for (const tc of found.toolCalls) {
+            if (!trackedToolCalls.has(tc.toolCallId)) {
+              trackedToolCalls.set(tc.toolCallId, {
+                assistantEntryId: found.entryId,
+                toolName: tc.toolName,
+                status: 'pending',
+              });
+            }
+          }
+        });
+      }
+
+      return trackedToolCalls.get(toolCallId)?.assistantEntryId ?? found.entryId;
     };
 
     const isPausedTurn = (): boolean =>
@@ -360,6 +569,119 @@ export function createPiAgentRunner(config: PiAgentRunnerConfig = {}): AgentRunn
       });
     };
 
+    const toolLifecycleExtension: ExtensionFactory = (pi: ExtensionAPI) => {
+      pi.on('tool_execution_start', async (event, extCtx) => {
+        try {
+          const assistantEntryId = await ensureAssistantToolCallsPending(event.toolCallId);
+          if (!assistantEntryId || ctx.signal.aborted) {
+            return;
+          }
+
+          await runSerializedCheckpoint(async () => {
+            const current = trackedToolCalls.get(event.toolCallId);
+            if (!current || current.status !== 'pending') {
+              return;
+            }
+            if (ctx.onToolLifecycle) {
+              await ctx.onToolLifecycle.onToolCallRunning({
+                assistantEntryId,
+                toolCallId: event.toolCallId,
+              });
+            } else if (fallbackToolCallRepo) {
+              await fallbackToolCallRepo.markRunning(
+                ctx.sessionId,
+                assistantEntryId,
+                event.toolCallId
+              );
+            }
+            current.status = 'running';
+          });
+        } catch (err) {
+          checkpointError ??= err;
+          extCtx?.abort?.();
+          throw err;
+        }
+      });
+
+      pi.on('tool_execution_end', async (event, extCtx) => {
+        const tracked = trackedToolCalls.get(event.toolCallId);
+        if (!tracked) {
+          return;
+        }
+
+        const normalized = normalizeToolResultForPersistence(
+          event.toolName,
+          event.result,
+          maxPersistOutputChars,
+          maxPersistDetailsChars
+        );
+
+        // Defer WAITING_APPROVAL placeholder persistence to atomic commitTurnWaiting so a
+        // mid-pause crash never leaks a WAITING_APPROVAL result without a paired APPROVAL node.
+        if (normalized.rawText.startsWith('WAITING_APPROVAL:')) {
+          return;
+        }
+
+        const isInterrupted = Boolean(
+          event.isError &&
+            (ctx.signal.aborted || normalized.rawText.trim() === 'Operation aborted')
+        );
+        const finalStatus: 'completed' | 'error' = event.isError ? 'error' : 'completed';
+        const finalContent: Array<Record<string, unknown>> = isInterrupted
+          ? [{ type: 'text', text: INTERRUPTED_TOOL_RESULT_TEXT }]
+          : normalized.content;
+        const finalDetails = isInterrupted ? null : normalized.details;
+        const finalErrorMessage = isInterrupted
+          ? INTERRUPTED_TOOL_RESULT_TEXT
+          : event.isError
+            ? normalized.rawText || 'Tool execution failed.'
+            : null;
+        const durationMs = typeof event.durationMs === 'number' ? event.durationMs : null;
+
+        try {
+          await runSerializedCheckpoint(async () => {
+            if (ctx.onToolLifecycle) {
+              await ctx.onToolLifecycle.onToolCallCompleted({
+                assistantEntryId: tracked.assistantEntryId,
+                toolCallId: event.toolCallId,
+                status: finalStatus,
+                resultContent: finalContent,
+                resultDetails: finalDetails,
+                isError: Boolean(event.isError),
+                interrupted: isInterrupted,
+                errorMessage: finalErrorMessage,
+                durationMs,
+              });
+            } else if (fallbackToolCallRepo) {
+              await fallbackToolCallRepo.completeToolCall({
+                sessionId: ctx.sessionId,
+                assistantEntryId: tracked.assistantEntryId,
+                toolCallId: event.toolCallId,
+                status: finalStatus,
+                resultContent: finalContent,
+                resultDetails: finalDetails,
+                isError: Boolean(event.isError),
+                interrupted: isInterrupted,
+                errorMessage: finalErrorMessage,
+                durationMs,
+              });
+            }
+
+            tracked.status = finalStatus;
+            tracked.isError = Boolean(event.isError);
+            tracked.resultContent = finalContent;
+            tracked.resultDetails = finalDetails;
+            tracked.durationMs = durationMs;
+            tracked.interrupted = isInterrupted;
+          });
+        } catch (err) {
+          checkpointError ??= err;
+          extCtx?.abort?.();
+          throw err;
+        }
+      });
+    };
+
     const contextExt = ctx.contextManager.createContextExtension({
       onCheckpoint: async () => {
         // Defer persisting paused, aborted, or errored turns so SessionManager commits
@@ -367,6 +689,7 @@ export function createPiAgentRunner(config: PiAgentRunnerConfig = {}): AgentRunn
         // (and never writes stale/aborted entries into a destroyed or superseded session).
         if (
           isPausedTurn() ||
+          checkpointError !== undefined ||
           ctx.signal.aborted ||
           lastAssistantStopReason === 'error' ||
           lastAssistantStopReason === 'aborted'
@@ -398,6 +721,7 @@ export function createPiAgentRunner(config: PiAgentRunnerConfig = {}): AgentRunn
         securityExt.extension,
         githubExt.extension,
         eagerPromptSyncExtension,
+        toolLifecycleExtension,
         contextExt,
       ],
       appendSystemPrompt: [ctx.contextManager.getStaticSystemPrompt()],
@@ -502,8 +826,124 @@ export function createPiAgentRunner(config: PiAgentRunnerConfig = {}): AgentRunn
     } finally {
       ctx.signal.removeEventListener('abort', onAbort);
       unsubscribe();
+      await checkpointMutex;
       await emitChain;
       session.dispose();
+    }
+
+    // Graceful interruption cleanup: finalize any non-terminal (`pending` / `running`)
+    // tool calls to `error` (`interrupted = true`) and close any dangling tail `assistant`
+    // tool calls in `piSessionManager` before returning `piDelta` (skip clean approval/CB pauses).
+    const hasNonTerminalTrackedTools = Array.from(trackedToolCalls.values()).some(
+      (tc) => tc.status === 'pending' || tc.status === 'running'
+    );
+    const shouldFinalizeInterruptedTools =
+      !isPausedTurn() &&
+      (hasNonTerminalTrackedTools ||
+        Boolean(promptError) ||
+        ctx.signal.aborted ||
+        lastAssistantStopReason === 'aborted' ||
+        lastAssistantStopReason === 'error');
+
+    if (shouldFinalizeInterruptedTools && hasNonTerminalTrackedTools) {
+      try {
+        await runSerializedCheckpoint(async () => {
+          if (ctx.onToolLifecycle) {
+            await ctx.onToolLifecycle.onInterruptPendingToolCalls({
+              errorMessage: INTERRUPTED_TOOL_RESULT_TEXT,
+            });
+          } else if (fallbackToolCallRepo) {
+            await fallbackToolCallRepo.markNonTerminalInterruptedBySession(
+              ctx.sessionId,
+              INTERRUPTED_TOOL_RESULT_TEXT
+            );
+          }
+          for (const tracked of trackedToolCalls.values()) {
+            if (tracked.status === 'pending' || tracked.status === 'running') {
+              tracked.status = 'error';
+              tracked.isError = true;
+              tracked.interrupted = true;
+              tracked.resultContent = [{ type: 'text', text: INTERRUPTED_TOOL_RESULT_TEXT }];
+              tracked.resultDetails = null;
+            }
+          }
+        });
+      } catch {
+        // Best-effort cleanup: never mask the primary abort/fencing/prompt error.
+      }
+    }
+
+    if (shouldFinalizeInterruptedTools && !interceptedApproval) {
+      const branch = piSessionManager.getBranch();
+      let tailAssistantIdx = -1;
+      for (let i = branch.length - 1; i >= 0; i -= 1) {
+        const entry = branch[i];
+        if (entry.type === 'compaction' || entry.type === 'branch_summary') {
+          break;
+        }
+        if (entry.type === 'message') {
+          if (entry.message.role === 'assistant') {
+            tailAssistantIdx = i;
+            break;
+          }
+          if (entry.message.role !== 'toolResult') {
+            break;
+          }
+        }
+      }
+
+      if (tailAssistantIdx !== -1) {
+        const astEntry = branch[tailAssistantIdx];
+        if (astEntry.type === 'message' && astEntry.message.role === 'assistant') {
+          const stopReason = (astEntry.message as { stopReason?: string }).stopReason;
+          if (stopReason !== 'error' && stopReason !== 'aborted') {
+            const calls = extractAssistantToolCalls(astEntry.message.content);
+            const answeredIds = new Set<string>();
+            for (let i = tailAssistantIdx + 1; i < branch.length; i += 1) {
+              const entry = branch[i];
+              if (entry.type === 'message' && entry.message.role === 'toolResult') {
+                answeredIds.add(entry.message.toolCallId);
+              }
+            }
+
+            for (const tc of calls) {
+              if (!answeredIds.has(tc.toolCallId)) {
+                const tracked = trackedToolCalls.get(tc.toolCallId);
+                if (
+                  tracked &&
+                  (tracked.status === 'completed' ||
+                    (tracked.status === 'error' && !tracked.interrupted)) &&
+                  tracked.resultContent
+                ) {
+                  piSessionManager.appendMessage({
+                    role: 'toolResult',
+                    toolCallId: tc.toolCallId,
+                    toolName: tc.toolName,
+                    content: tracked.resultContent as any,
+                    ...(tracked.resultDetails !== null && tracked.resultDetails !== undefined
+                      ? { details: tracked.resultDetails as any }
+                      : {}),
+                    isError: Boolean(tracked.isError),
+                    ...(typeof tracked.durationMs === 'number'
+                      ? { durationMs: tracked.durationMs }
+                      : {}),
+                    timestamp: Date.now(),
+                  });
+                } else {
+                  piSessionManager.appendMessage({
+                    role: 'toolResult',
+                    toolCallId: tc.toolCallId,
+                    toolName: tc.toolName,
+                    content: [{ type: 'text', text: INTERRUPTED_TOOL_RESULT_TEXT }],
+                    isError: true,
+                    timestamp: Date.now(),
+                  });
+                }
+              }
+            }
+          }
+        }
+      }
     }
 
     if (checkpointError) {

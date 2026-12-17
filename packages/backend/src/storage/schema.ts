@@ -2,6 +2,7 @@ import { sql } from 'drizzle-orm';
 import {
   bigint,
   bigserial,
+  boolean,
   customType,
   index,
   integer,
@@ -18,6 +19,7 @@ import type {
   TaskNodeStatus,
   TaskNodeType,
   TaskStatus,
+  ToolCallStatus,
 } from './types.js';
 
 export const bytea = customType<{ data: Buffer; driverData: Buffer | Uint8Array }>({
@@ -166,6 +168,38 @@ export const workspaceSnapshots = pgTable('workspace_snapshots', {
   updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
 });
 
+export const toolCalls = pgTable(
+  'tool_calls',
+  {
+    seq: bigserial('seq', { mode: 'number' }).notNull(),
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    taskId: text('task_id').references(() => tasks.id, { onDelete: 'set null' }),
+    turnNodeId: text('turn_node_id').references(() => taskNodes.id, { onDelete: 'set null' }),
+    assistantEntryId: text('assistant_entry_id').notNull(),
+    toolCallId: text('tool_call_id').notNull(),
+    toolName: text('tool_name').notNull(),
+    args: jsonb('args').$type<Record<string, unknown>>().notNull(),
+    status: text('status').$type<ToolCallStatus>().notNull(),
+    resultContent: jsonb('result_content').$type<Array<Record<string, unknown>> | null>(),
+    resultDetails: jsonb('result_details').$type<unknown | null>(),
+    isError: boolean('is_error').notNull().default(false),
+    interrupted: boolean('interrupted').notNull().default(false),
+    errorMessage: text('error_message'),
+    durationMs: integer('duration_ms'),
+    createdAt: bigint('created_at', { mode: 'number' }).notNull(),
+    updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
+    completedAt: bigint('completed_at', { mode: 'number' }),
+  },
+  (table) => [
+    primaryKey({ columns: [table.sessionId, table.assistantEntryId, table.toolCallId] }),
+    index('idx_tool_calls_session_seq').on(table.sessionId, table.seq),
+    index('idx_tool_calls_session_assistant').on(table.sessionId, table.assistantEntryId),
+    index('idx_tool_calls_task_status').on(table.taskId, table.status),
+  ]
+);
+
 export const schema = {
   sessions,
   sandboxes,
@@ -174,6 +208,7 @@ export const schema = {
   tasks,
   taskNodes,
   workspaceSnapshots,
+  toolCalls,
 };
 
 export const SCHEMA_STATEMENTS: readonly string[] = [
@@ -272,4 +307,31 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     created_at BIGINT NOT NULL,
     updated_at BIGINT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS tool_calls (
+    seq BIGSERIAL NOT NULL,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+    turn_node_id TEXT REFERENCES task_nodes(id) ON DELETE SET NULL,
+    assistant_entry_id TEXT NOT NULL,
+    tool_call_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    args JSONB NOT NULL,
+    status TEXT NOT NULL,
+    result_content JSONB,
+    result_details JSONB,
+    is_error BOOLEAN NOT NULL DEFAULT FALSE,
+    interrupted BOOLEAN NOT NULL DEFAULT FALSE,
+    error_message TEXT,
+    duration_ms INTEGER,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    completed_at BIGINT,
+    PRIMARY KEY (session_id, assistant_entry_id, tool_call_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_tool_calls_session_seq
+    ON tool_calls (session_id, seq)`,
+  `CREATE INDEX IF NOT EXISTS idx_tool_calls_session_assistant
+    ON tool_calls (session_id, assistant_entry_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_tool_calls_task_status
+    ON tool_calls (task_id, status)`,
 ];

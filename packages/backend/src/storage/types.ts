@@ -144,3 +144,26 @@ export interface SessionContextEntryRecord {
   payload: Record<string, unknown>;
   createdAt: number;
 }
+
+export type ToolCallStatus = 'pending' | 'running' | 'completed' | 'error';
+
+export interface ToolCallRecord {
+  seq: number;
+  sessionId: string;
+  taskId: string | null;
+  turnNodeId: string | null;
+  assistantEntryId: string;
+  toolCallId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  status: ToolCallStatus;
+  resultContent: Array<Record<string, unknown>> | null;
+  resultDetails: unknown | null;
+  isError: boolean;
+  interrupted: boolean;
+  errorMessage: string | null;
+  durationMs: number | null;
+  createdAt: number;
+  updatedAt: number;
+  completedAt: number | null;
+}

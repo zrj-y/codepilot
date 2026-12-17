@@ -1,15 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import type { SessionEntry, SessionManager as PiSessionManager } from '@earendil-works/pi-coding-agent';
-import type {
-  ApplyApprovalOutcomeResult,
-  ApprovalExecOutcome,
-  ApprovalToolTarget,
-  ContextManager,
+import {
+  INTERRUPTED_TOOL_RESULT_TEXT,
+  type ApplyApprovalOutcomeResult,
+  type ApprovalExecOutcome,
+  type ApprovalToolTarget,
+  type ContextManager,
 } from './context-manager.js';
 import { DEFAULT_MAX_SNAPSHOT_BYTES, WORKSPACE_ROOT } from './sandbox/docker-sandbox.js';
 import {
   SandboxRepository,
+  ToolCallRepository,
   sessions as sessionsTable,
   type ApprovalDecision,
   type Database,
@@ -31,6 +33,7 @@ import {
   type TaskRecord,
   type TaskRepository,
   type TaskStatus,
+  type ToolCallRecord,
   type WorkspaceSnapshotRecord,
 } from './storage/index.js';
 
@@ -90,6 +93,7 @@ export interface TaskCoordinatorOptions {
   taskNodes: TaskNodeRepository;
   messages: MessageRepository;
   snapshots: SnapshotRepository;
+  toolCalls?: ToolCallRepository;
   contextManager: ContextManager;
   maxSnapshotBytes?: number;
 }
@@ -237,6 +241,55 @@ export interface PersistRunningContextDeltaInput {
   now?: number;
 }
 
+export interface PendingToolCallSpec {
+  toolCallId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+}
+
+export interface RecordAssistantToolCallsPendingInput {
+  sessionId: string;
+  taskId: string;
+  turnNodeId: string;
+  piDelta: PiDeltaEntriesInput;
+  assistantEntryId: string;
+  toolCalls: readonly PendingToolCallSpec[];
+  now?: number;
+}
+
+export interface MarkToolCallRunningInput {
+  sessionId: string;
+  taskId: string;
+  turnNodeId: string;
+  assistantEntryId: string;
+  toolCallId: string;
+  now?: number;
+}
+
+export interface CompleteToolCallInput {
+  sessionId: string;
+  taskId: string;
+  turnNodeId: string;
+  assistantEntryId: string;
+  toolCallId: string;
+  status: 'completed' | 'error';
+  resultContent: Array<Record<string, unknown>> | null;
+  resultDetails: unknown | null;
+  isError: boolean;
+  interrupted: boolean;
+  errorMessage: string | null;
+  durationMs: number | null;
+  now?: number;
+}
+
+export interface InterruptActiveToolCallsInput {
+  sessionId: string;
+  taskId: string;
+  turnNodeId: string;
+  errorMessage?: string;
+  now?: number;
+}
+
 export interface RecordApprovalOutcomeInput {
   sessionId: string;
   taskId: string;
@@ -378,6 +431,7 @@ export class TaskCoordinator {
   private readonly taskNodes: TaskNodeRepository;
   private readonly messages: MessageRepository;
   private readonly snapshots: SnapshotRepository;
+  private readonly toolCalls: ToolCallRepository;
   private readonly contextManager: ContextManager;
   private readonly maxSnapshotBytes: number;
 
@@ -389,6 +443,7 @@ export class TaskCoordinator {
     this.taskNodes = options.taskNodes;
     this.messages = options.messages;
     this.snapshots = options.snapshots;
+    this.toolCalls = options.toolCalls ?? new ToolCallRepository(options.db);
     this.contextManager = options.contextManager;
     this.maxSnapshotBytes = options.maxSnapshotBytes ?? DEFAULT_MAX_WORKSPACE_SNAPSHOT_BYTES;
   }
@@ -953,6 +1008,13 @@ export class TaskCoordinator {
         }
 
         cancelledTask = await this.tasks.markCancelled(activeTask.id, reason, ts, tx);
+        await this.toolCalls.markNonTerminalInterruptedByTask(
+          sessionId,
+          activeTask.id,
+          INTERRUPTED_TOOL_RESULT_TEXT,
+          ts,
+          tx
+        );
       }
 
       await this.snapshots.deleteBySessionId(sessionId, tx);
@@ -1138,6 +1200,13 @@ export class TaskCoordinator {
       }
 
       const artifacts = await this.persistTurnArtifacts(input.sessionId, input, ts, tx);
+      await this.toolCalls.markNonTerminalInterruptedByTask(
+        input.sessionId,
+        input.taskId,
+        INTERRUPTED_TOOL_RESULT_TEXT,
+        ts,
+        tx
+      );
       await this.sandboxes.touchActiveBySession(input.sessionId, ts, tx);
 
       return {
@@ -1296,6 +1365,13 @@ export class TaskCoordinator {
       }
 
       const artifacts = await this.persistTurnArtifacts(input.sessionId, input, ts, tx);
+      await this.toolCalls.markNonTerminalInterruptedByTask(
+        input.sessionId,
+        input.taskId,
+        INTERRUPTED_TOOL_RESULT_TEXT,
+        ts,
+        tx
+      );
       await this.sandboxes.touchActiveBySession(input.sessionId, ts, tx);
 
       return {
@@ -1440,6 +1516,37 @@ export class TaskCoordinator {
     });
   }
 
+  private async assertRunningTurnOwnership(
+    tx: DrizzleDb,
+    session: SessionRecord | null,
+    sessionId: string,
+    taskId: string,
+    turnNodeId: string,
+    action: string
+  ): Promise<void> {
+    if (!session || session.status === 'DESTROYED' || session.activeTaskId !== taskId) {
+      throw new TaskStateTransitionError(
+        sessionId,
+        `Cannot ${action} for task "${taskId}": session "${sessionId}" is missing, destroyed, or bound to a different task.`,
+        { taskId, nodeId: turnNodeId }
+      );
+    }
+
+    const task = await this.tasks.findById(taskId, tx);
+    if (
+      !task ||
+      task.sessionId !== sessionId ||
+      task.status !== 'RUNNING' ||
+      task.currentNodeId !== turnNodeId
+    ) {
+      throw new TaskStateTransitionError(
+        sessionId,
+        `Cannot ${action}: task "${taskId}" is not RUNNING on turn node "${turnNodeId}" in session "${sessionId}".`,
+        { taskId, nodeId: turnNodeId }
+      );
+    }
+  }
+
   /**
    * Atomically persists intermediate Pi context delta entries for an actively running turn.
    * Enforces PostgreSQL-level ownership fencing under `withLockedSession`:
@@ -1452,27 +1559,14 @@ export class TaskCoordinator {
     const ts = input.now ?? Date.now();
 
     return this.withLockedSession(input.sessionId, async (tx, session) => {
-      if (!session || session.status === 'DESTROYED' || session.activeTaskId !== input.taskId) {
-        throw new TaskStateTransitionError(
-          input.sessionId,
-          `Cannot persist context delta for task "${input.taskId}": session "${input.sessionId}" is missing, destroyed, or bound to a different task.`,
-          { taskId: input.taskId, nodeId: input.turnNodeId }
-        );
-      }
-
-      const task = await this.tasks.findById(input.taskId, tx);
-      if (
-        !task ||
-        task.sessionId !== input.sessionId ||
-        task.status !== 'RUNNING' ||
-        task.currentNodeId !== input.turnNodeId
-      ) {
-        throw new TaskStateTransitionError(
-          input.sessionId,
-          `Cannot persist context delta: task "${input.taskId}" is not RUNNING on turn node "${input.turnNodeId}" in session "${input.sessionId}".`,
-          { taskId: input.taskId, nodeId: input.turnNodeId }
-        );
-      }
+      await this.assertRunningTurnOwnership(
+        tx,
+        session,
+        input.sessionId,
+        input.taskId,
+        input.turnNodeId,
+        'persist context delta'
+      );
 
       const persisted = await this.contextManager.persistDeltaEntries(
         input.sessionId,
@@ -1486,6 +1580,175 @@ export class TaskCoordinator {
       }
       return persisted;
     });
+  }
+
+  /**
+   * Atomically persists the assistant message containing tool calls alongside `pending`
+   * `tool_calls` rows before any tool in the batch executes, fenced by `(active_task_id, current_node_id)`.
+   */
+  public async recordAssistantToolCallsPending(
+    input: RecordAssistantToolCallsPendingInput
+  ): Promise<{
+    persistedContextEntries: SessionContextEntryRecord[];
+    toolCalls: ToolCallRecord[];
+  }> {
+    const ts = input.now ?? Date.now();
+
+    return this.withLockedSession(input.sessionId, async (tx, session) => {
+      await this.assertRunningTurnOwnership(
+        tx,
+        session,
+        input.sessionId,
+        input.taskId,
+        input.turnNodeId,
+        'record pending tool calls'
+      );
+
+      const persistedContextEntries = await this.contextManager.persistDeltaEntries(
+        input.sessionId,
+        input.piDelta.piSessionManager,
+        input.piDelta.committedEntryIds,
+        tx
+      );
+
+      const insertedToolCalls: ToolCallRecord[] = [];
+      for (const tc of input.toolCalls) {
+        const inserted = await this.toolCalls.insertPendingIgnoreConflict(
+          {
+            sessionId: input.sessionId,
+            taskId: input.taskId,
+            turnNodeId: input.turnNodeId,
+            assistantEntryId: input.assistantEntryId,
+            toolCallId: tc.toolCallId,
+            toolName: tc.toolName,
+            args: tc.args,
+            createdAt: ts,
+          },
+          tx
+        );
+        if (inserted) {
+          insertedToolCalls.push(inserted);
+        }
+      }
+
+      if (persistedContextEntries.length > 0 || insertedToolCalls.length > 0) {
+        await this.sessions.touchUpdatedAt(input.sessionId, ts, tx);
+        await this.sandboxes.touchActiveBySession(input.sessionId, ts, tx);
+      }
+
+      return {
+        persistedContextEntries,
+        toolCalls: insertedToolCalls,
+      };
+    });
+  }
+
+  /**
+   * Fenced transition `pending -> running` for a single tool call.
+   */
+  public async markToolCallRunning(
+    input: MarkToolCallRunningInput
+  ): Promise<ToolCallRecord | null> {
+    const ts = input.now ?? Date.now();
+
+    return this.withLockedSession(input.sessionId, async (tx, session) => {
+      await this.assertRunningTurnOwnership(
+        tx,
+        session,
+        input.sessionId,
+        input.taskId,
+        input.turnNodeId,
+        'mark tool call running'
+      );
+
+      const updated = await this.toolCalls.markRunning(
+        input.sessionId,
+        input.assistantEntryId,
+        input.toolCallId,
+        ts,
+        tx
+      );
+      if (updated) {
+        await this.sandboxes.touchActiveBySession(input.sessionId, ts, tx);
+      }
+      return updated;
+    });
+  }
+
+  /**
+   * Fenced transition `pending | running -> completed | error` for a single finished tool call.
+   */
+  public async completeToolCall(
+    input: CompleteToolCallInput
+  ): Promise<ToolCallRecord | null> {
+    const ts = input.now ?? Date.now();
+
+    return this.withLockedSession(input.sessionId, async (tx, session) => {
+      await this.assertRunningTurnOwnership(
+        tx,
+        session,
+        input.sessionId,
+        input.taskId,
+        input.turnNodeId,
+        'complete tool call'
+      );
+
+      const updated = await this.toolCalls.completeToolCall(
+        {
+          sessionId: input.sessionId,
+          assistantEntryId: input.assistantEntryId,
+          toolCallId: input.toolCallId,
+          status: input.status,
+          resultContent: input.resultContent,
+          resultDetails: input.resultDetails,
+          isError: input.isError,
+          interrupted: input.interrupted,
+          errorMessage: input.errorMessage,
+          durationMs: input.durationMs,
+          completedAt: ts,
+        },
+        tx
+      );
+      if (updated) {
+        await this.sessions.touchUpdatedAt(input.sessionId, ts, tx);
+        await this.sandboxes.touchActiveBySession(input.sessionId, ts, tx);
+      }
+      return updated;
+    });
+  }
+
+  /**
+   * Gracefully finalizes any non-terminal (`pending` / `running`) tool calls for an active
+   * running turn to `error` (`interrupted = true`) during abort/stream-disconnect cleanup.
+   */
+  public async interruptActiveToolCalls(
+    input: InterruptActiveToolCallsInput
+  ): Promise<ToolCallRecord[]> {
+    const ts = input.now ?? Date.now();
+    const errorMessage = input.errorMessage ?? INTERRUPTED_TOOL_RESULT_TEXT;
+
+    return this.withLockedSession(input.sessionId, async (tx, session) => {
+      await this.assertRunningTurnOwnership(
+        tx,
+        session,
+        input.sessionId,
+        input.taskId,
+        input.turnNodeId,
+        'interrupt active tool calls'
+      );
+
+      return this.toolCalls.markNonTerminalInterruptedByTask(
+        input.sessionId,
+        input.taskId,
+        errorMessage,
+        ts,
+        tx
+      );
+    });
+  }
+
+  public listToolCallsBySession(sessionId: string): Promise<ToolCallRecord[]> {
+    return this.toolCalls.listBySession(sessionId);
   }
 
   /**
@@ -1532,6 +1795,14 @@ export class TaskCoordinator {
       if (!failedTask) {
         return null;
       }
+
+      await this.toolCalls.markNonTerminalInterruptedByTask(
+        sessionId,
+        task.id,
+        INTERRUPTED_TOOL_RESULT_TEXT,
+        ts,
+        tx
+      );
 
       const releasedSession = await this.sessions.releaseActiveTask(sessionId, task.id, ts, tx);
       if (!releasedSession) {

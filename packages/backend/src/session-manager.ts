@@ -41,6 +41,7 @@ import {
   SnapshotRepository,
   TaskNodeRepository,
   TaskRepository,
+  ToolCallRepository,
   type ApprovalDecision,
   type ApprovalNodeOutput,
   type CircuitBreakerNodeOutput,
@@ -55,6 +56,7 @@ import {
   type SseEventType,
   type TaskNodeRecord,
   type TaskRecord,
+  type ToolCallRecord,
 } from './storage/index.js';
 import {
   TaskCoordinator,
@@ -172,6 +174,7 @@ export class CodePilotSessionManager {
     this.messages = new MessageRepository(options.db);
     const contextEntries = new ContextEntryRepository(options.db);
     const snapshots = new SnapshotRepository(options.db);
+    const toolCalls = new ToolCallRepository(options.db);
 
     const maxSnapshotBytes = options.maxSnapshotBytes ?? DEFAULT_MAX_SNAPSHOT_BYTES;
     const maxToolOutputChars = options.maxToolOutputChars ?? DEFAULT_MAX_TOOL_OUTPUT_CHARS;
@@ -180,6 +183,7 @@ export class CodePilotSessionManager {
       options.contextManager ??
       new ContextManager({
         contextEntryRepo: contextEntries,
+        toolCallRepo: toolCalls,
         db: options.db,
         maxToolOutputChars,
       });
@@ -194,6 +198,7 @@ export class CodePilotSessionManager {
         taskNodes: this.taskNodes,
         messages: this.messages,
         snapshots,
+        toolCalls,
         contextManager,
         maxSnapshotBytes,
       });
@@ -800,6 +805,10 @@ export class CodePilotSessionManager {
 
   public listTaskNodes(taskId: string): Promise<TaskNodeRecord[]> {
     return this.taskNodes.listByTask(taskId);
+  }
+
+  public listToolCalls(sessionId: string): Promise<ToolCallRecord[]> {
+    return this.taskCoordinator.listToolCallsBySession(sessionId);
   }
 
   public async listPendingApprovals(sessionId: string): Promise<TaskNodeRecord[]> {

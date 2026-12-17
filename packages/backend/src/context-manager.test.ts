@@ -11,10 +11,12 @@ import {
   ApprovalToolCallPairingError,
   ContextEntryConflictError,
   ContextManager,
+  INTERRUPTED_TOOL_RESULT_TEXT,
   PAUSED_SIBLING_TOOL_RESULT_TEXT,
   buildApprovalContinuation,
   canonicalJsonStringify,
   extractToolResultText,
+  repairUnmatchedToolCallsInMessages,
   selectActiveContextRows,
   truncateToolDetails,
   truncateToolOutput,
@@ -25,6 +27,7 @@ import {
   ContextEntryRepository,
   Database,
   SessionRepository,
+  ToolCallRepository,
   schema,
   type SessionContextEntryRecord,
 } from './storage/index.js';
@@ -1073,6 +1076,135 @@ describe('ContextManager', () => {
 
       const rows = await contextEntryRepo.listBySession('sess_appr_tx');
       expect(rows).toHaveLength(3);
+    });
+  });
+
+  describe('hard-crash read-time toolCall repair', () => {
+    it('restores completed tool_calls and maps pending/running calls to interrupted error without re-execution', async () => {
+      const { db, sessions, manager } = await createTestHarness();
+      const toolCalls = new ToolCallRepository(db);
+      await sessions.insert({ id: 'sess_crash_repair' });
+
+      const pi = PiSessionManager.inMemory(WORKSPACE_ROOT, { id: 'sess_crash_repair' });
+      pi.appendMessage(makeUserMessage('edit app.ts and search docs'));
+      const assistantEntryId = pi.appendMessage(
+        makeAssistantToolCallsMessage([
+          { id: 'tc_edit', name: 'edit', arguments: { path: 'app.ts' } },
+          { id: 'tc_search', name: 'bash', arguments: { command: 'rg foo' } },
+          { id: 'tc_pending', name: 'read', arguments: { path: 'README.md' } },
+        ])
+      );
+      // Simulate hard crash after assistant + edit completed in tool_calls, before turn_end
+      await manager.persistDeltaEntries('sess_crash_repair', pi, []);
+
+      await toolCalls.insertPendingIgnoreConflict({
+        sessionId: 'sess_crash_repair',
+        assistantEntryId,
+        toolCallId: 'tc_edit',
+        toolName: 'edit',
+        args: { path: 'app.ts' },
+      });
+      await toolCalls.markRunning('sess_crash_repair', assistantEntryId, 'tc_edit');
+      await toolCalls.completeToolCall({
+        sessionId: 'sess_crash_repair',
+        assistantEntryId,
+        toolCallId: 'tc_edit',
+        status: 'completed',
+        resultContent: [{ type: 'text', text: 'Successfully edited app.ts' }],
+        resultDetails: { diff: '+1 -1' },
+        isError: false,
+        interrupted: false,
+        durationMs: 12,
+      });
+
+      await toolCalls.insertPendingIgnoreConflict({
+        sessionId: 'sess_crash_repair',
+        assistantEntryId,
+        toolCallId: 'tc_search',
+        toolName: 'bash',
+        args: { command: 'rg foo' },
+      });
+      await toolCalls.markRunning('sess_crash_repair', assistantEntryId, 'tc_search');
+
+      await toolCalls.insertPendingIgnoreConflict({
+        sessionId: 'sess_crash_repair',
+        assistantEntryId,
+        toolCallId: 'tc_pending',
+        toolName: 'read',
+        args: { path: 'README.md' },
+      });
+
+      const hydrated = await manager.hydratePiSession('sess_crash_repair');
+      expect(hydrated.repairedToolCallIds).toEqual(['tc_edit', 'tc_search', 'tc_pending']);
+      // Loaded entries are still only [user, assistant]; repaired toolResults remain delta to be persisted next turn
+      expect(hydrated.loadedEntryCount).toBe(2);
+
+      const toolResults = hydrated.sessionManager
+        .buildSessionContext()
+        .messages.filter(
+          (m): m is Extract<typeof m, { role: 'toolResult' }> => m.role === 'toolResult'
+        );
+      expect(toolResults).toHaveLength(3);
+
+      expect(toolResults[0].toolCallId).toBe('tc_edit');
+      expect(toolResults[0].isError).toBe(false);
+      expect(toolResults[0].content).toEqual([{ type: 'text', text: 'Successfully edited app.ts' }]);
+
+      expect(toolResults[1].toolCallId).toBe('tc_search');
+      expect(toolResults[1].isError).toBe(true);
+      expect(toolResults[1].content).toEqual([{ type: 'text', text: INTERRUPTED_TOOL_RESULT_TEXT }]);
+
+      expect(toolResults[2].toolCallId).toBe('tc_pending');
+      expect(toolResults[2].isError).toBe(true);
+      expect(toolResults[2].content).toEqual([{ type: 'text', text: INTERRUPTED_TOOL_RESULT_TEXT }]);
+
+      // Next delta persist permanently heals session_context_entries
+      const healed = await manager.persistDeltaEntries(
+        'sess_crash_repair',
+        hydrated.sessionManager,
+        hydrated.loadedEntryIds
+      );
+      expect(healed).toHaveLength(3);
+
+      const rehydrated = await manager.hydratePiSession('sess_crash_repair');
+      expect(rehydrated.repairedToolCallIds).toEqual([]);
+      expect(rehydrated.loadedEntryCount).toBe(5);
+    });
+
+    it('repairs mid-history unmatched tool calls in repairUnmatchedToolCallsInMessages and context hook', async () => {
+      const { manager } = await createTestHarness();
+      const rawMessages = [
+        makeUserMessage('turn 1'),
+        makeAssistantToolCallsMessage([
+          { id: 'tc_1', name: 'edit', arguments: { path: 'a.ts' } },
+          { id: 'tc_2', name: 'bash', arguments: { command: 'npm test' } },
+        ]),
+        makeToolResultMessage('tc_1', 'edit', 'edited ok', false),
+        makeUserMessage('turn 2'),
+      ];
+
+      const repaired = repairUnmatchedToolCallsInMessages(rawMessages);
+      expect(repaired.modified).toBe(true);
+      expect(repaired.repairedToolCallIds).toEqual(['tc_2']);
+      expect(repaired.messages).toHaveLength(5);
+      const inserted = repaired.messages[3] as Extract<
+        (typeof repaired.messages)[number],
+        { role: 'toolResult' }
+      >;
+      expect(inserted.role).toBe('toolResult');
+      expect(inserted.toolCallId).toBe('tc_2');
+      expect(inserted.isError).toBe(true);
+      expect(inserted.content).toEqual([{ type: 'text', text: INTERRUPTED_TOOL_RESULT_TEXT }]);
+      expect(repaired.messages[4].role).toBe('user');
+
+      // Also verified via context extension hook
+      const host = createFakeExtensionHost();
+      manager.createContextExtension()(host.pi);
+      const hookResult = (await host.emit('context', {
+        type: 'context',
+        messages: rawMessages,
+      })) as { messages?: unknown[] } | undefined;
+      expect(hookResult?.messages).toHaveLength(5);
     });
   });
 });

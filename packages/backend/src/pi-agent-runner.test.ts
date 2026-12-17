@@ -1,7 +1,7 @@
 import { PGlite } from '@electric-sql/pglite';
 import { drizzle } from 'drizzle-orm/pglite';
 import { afterEach, describe, expect, it } from 'vitest';
-import { ContextManager } from './context-manager.js';
+import { ContextManager, INTERRUPTED_TOOL_RESULT_TEXT } from './context-manager.js';
 import type { SandboxLike } from './extensions/sandbox-ext.js';
 import {
   createPiAgentRunner,
@@ -12,6 +12,7 @@ import {
   ContextEntryRepository,
   Database,
   SessionRepository,
+  ToolCallRepository,
   schema,
   type SseEventType,
 } from './storage/index.js';
@@ -27,13 +28,15 @@ async function createDbHarness(maxToolOutputChars = 200) {
 
   const sessions = new SessionRepository(db);
   const contextEntries = new ContextEntryRepository(db);
+  const toolCalls = new ToolCallRepository(db);
   const contextManager = new ContextManager({
     contextEntryRepo: contextEntries,
+    toolCallRepo: toolCalls,
     db,
     maxToolOutputChars,
   });
 
-  return { db, sessions, contextEntries, contextManager };
+  return { db, sessions, contextEntries, toolCalls, contextManager };
 }
 
 function createMemorySandbox(
@@ -626,5 +629,416 @@ describe('createPiAgentRunner (real Pi SDK headless integration)', () => {
     expect(directThrowResult.outcome).toBe('failed');
     expect(directThrowResult.errorMessage).toBeTruthy();
     expect(directThrowResult.piDelta).toBeDefined();
+  });
+
+  it('persists assistant + completed edit tool_call to PostgreSQL immediately while a sibling tool is still running', async () => {
+    const { sessions, contextEntries, toolCalls, contextManager } = await createDbHarness(500);
+    await sessions.insert({ id: 'sess_mid_batch', createdAt: 1000, updatedAt: 1000 });
+
+    let observedAssistantPersistedMidBatch = false;
+    let observedEditCompletedMidBatch = false;
+    let observedSlowRunningMidBatch = false;
+
+    const { sandbox, files } = createMemorySandbox(
+      { '/workspace/app.ts': 'export const value = 1;\n' },
+      async () => {
+        // Poll briefly until the parallel sibling `edit` tool has completed and persisted to PG
+        const deadline = Date.now() + 2000;
+        while (Date.now() < deadline) {
+          const rows = await toolCalls.listBySession('sess_mid_batch');
+          const editRow = rows.find((r) => r.toolCallId === 'tc_edit');
+          const slowRow = rows.find((r) => r.toolCallId === 'tc_slow');
+          if (editRow?.status === 'completed' && slowRow?.status === 'running') {
+            const entries = await contextEntries.listBySession('sess_mid_batch');
+            observedAssistantPersistedMidBatch = entries.some(
+              (e) =>
+                e.entryType === 'message' &&
+                (e.payload.message as { role?: string } | undefined)?.role === 'assistant'
+            );
+            observedEditCompletedMidBatch = true;
+            observedSlowRunningMidBatch = true;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        return { exitCode: 0, stdout: 'search-done\n', stderr: '', timedOut: false, durationMs: 25 };
+      }
+    );
+
+    const scripted = createScriptedStreamFn([
+      {
+        toolCalls: [
+          {
+            id: 'tc_edit',
+            name: 'edit',
+            arguments: { path: 'app.ts', oldText: 'value = 1', newText: 'value = 2' },
+          },
+          {
+            id: 'tc_slow',
+            name: 'bash',
+            arguments: { command: 'echo search-done' },
+          },
+        ],
+      },
+      { text: 'All done.' },
+    ]);
+
+    const runner = createPiAgentRunner({
+      llmBaseUrl: 'http://127.0.0.1:19999/v1',
+      llmApiKey: 'test-key',
+      llmModel: 'mock-model',
+      streamFn: scripted.streamFn,
+    });
+
+    const result = await runner({
+      sessionId: 'sess_mid_batch',
+      prompt: 'Edit app.ts and run search',
+      contextManager,
+      sandbox,
+      signal: new AbortController().signal,
+      onEvent: async () => {},
+    });
+
+    expect(result.outcome).toBe('completed');
+    expect(files.get('/workspace/app.ts')).toBe('export const value = 2;\n');
+    expect(observedAssistantPersistedMidBatch).toBe(true);
+    expect(observedEditCompletedMidBatch).toBe(true);
+    expect(observedSlowRunningMidBatch).toBe(true);
+
+    const finalRows = await toolCalls.listBySession('sess_mid_batch');
+    expect(finalRows.map((r) => ({ id: r.toolCallId, status: r.status }))).toEqual([
+      { id: 'tc_edit', status: 'completed' },
+      { id: 'tc_slow', status: 'completed' },
+    ]);
+  });
+
+  it('gracefully marks unfinished sibling tool_calls as error(interrupted) on abort while keeping completed edit intact', async () => {
+    const { sessions, toolCalls, contextManager } = await createDbHarness(500);
+    await sessions.insert({ id: 'sess_graceful_abort', createdAt: 1000, updatedAt: 1000 });
+
+    const ac = new AbortController();
+    const { sandbox } = createMemorySandbox(
+      { '/workspace/app.ts': 'const x = 1;\n' },
+      async (_cmd, options) => {
+        const deadline = Date.now() + 2000;
+        while (Date.now() < deadline) {
+          const rows = await toolCalls.listBySession('sess_graceful_abort');
+          if (rows.find((r) => r.toolCallId === 'tc_edit')?.status === 'completed') {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        // Trigger graceful abort while slow tool is still running
+        ac.abort(new Error('Graceful shutdown'));
+        await new Promise<void>((resolve) => {
+          if (options?.signal?.aborted) {
+            resolve();
+            return;
+          }
+          options?.signal?.addEventListener('abort', () => resolve(), { once: true });
+          setTimeout(resolve, 200);
+        });
+        throw new Error('Operation aborted');
+      }
+    );
+
+    const scripted = createScriptedStreamFn([
+      {
+        toolCalls: [
+          {
+            id: 'tc_edit',
+            name: 'edit',
+            arguments: { path: 'app.ts', oldText: 'x = 1', newText: 'x = 2' },
+          },
+          {
+            id: 'tc_slow',
+            name: 'bash',
+            arguments: { command: 'sleep 30' },
+          },
+        ],
+      },
+      { text: 'SHOULD_NOT_BE_REACHED' },
+    ]);
+
+    const runner = createPiAgentRunner({
+      llmBaseUrl: 'http://127.0.0.1:19999/v1',
+      llmApiKey: 'test-key',
+      llmModel: 'mock-model',
+      streamFn: scripted.streamFn,
+    });
+
+    const result = await runner({
+      sessionId: 'sess_graceful_abort',
+      prompt: 'Edit and wait',
+      contextManager,
+      sandbox,
+      signal: ac.signal,
+      onEvent: async () => {},
+    });
+
+    expect(result.outcome).toBe('failed');
+    const rows = await toolCalls.listBySession('sess_graceful_abort');
+    const editRow = rows.find((r) => r.toolCallId === 'tc_edit');
+    const slowRow = rows.find((r) => r.toolCallId === 'tc_slow');
+
+    expect(editRow?.status).toBe('completed');
+    expect(editRow?.isError).toBe(false);
+    expect(editRow?.interrupted).toBe(false);
+
+    expect(slowRow?.status).toBe('error');
+    expect(slowRow?.isError).toBe(true);
+    expect(slowRow?.interrupted).toBe(true);
+    expect(slowRow?.errorMessage).toBe(INTERRUPTED_TOOL_RESULT_TEXT);
+  });
+
+  it('repairs hard-crashed tool calls on read before the next LLM call without re-executing them', async () => {
+    const { sessions, contextEntries, toolCalls, contextManager } = await createDbHarness(500);
+    await sessions.insert({ id: 'sess_hard_crash', createdAt: 1000, updatedAt: 1000 });
+
+    // Seed PostgreSQL with the exact state left by a SIGKILL right after `edit` completed
+    const { SessionManager: PiSessionManager } = await import('@earendil-works/pi-coding-agent');
+    const crashedPi = PiSessionManager.inMemory('/workspace', { id: 'sess_hard_crash' });
+    crashedPi.appendMessage({
+      role: 'user',
+      content: 'Edit app.ts and search docs',
+      timestamp: 1000,
+    });
+    const astEntryId = crashedPi.appendMessage({
+      role: 'assistant',
+      content: [
+        {
+          type: 'toolCall',
+          id: 'tc_edit_1',
+          name: 'edit',
+          arguments: { path: 'app.ts', oldText: 'v=1', newText: 'v=2' },
+        },
+        {
+          type: 'toolCall',
+          id: 'tc_search_1',
+          name: 'bash',
+          arguments: { command: 'curl https://example.com' },
+        },
+      ],
+      api: 'openai-completions',
+      provider: 'codepilot',
+      model: 'mock-model',
+      usage: {
+        input: 10,
+        output: 5,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 15,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: 'toolUse',
+      timestamp: 1001,
+    });
+    await contextManager.persistDeltaEntries('sess_hard_crash', crashedPi, []);
+
+    await toolCalls.insertPendingIgnoreConflict({
+      sessionId: 'sess_hard_crash',
+      assistantEntryId: astEntryId,
+      toolCallId: 'tc_edit_1',
+      toolName: 'edit',
+      args: { path: 'app.ts', oldText: 'v=1', newText: 'v=2' },
+    });
+    await toolCalls.markRunning('sess_hard_crash', astEntryId, 'tc_edit_1');
+    await toolCalls.completeToolCall({
+      sessionId: 'sess_hard_crash',
+      assistantEntryId: astEntryId,
+      toolCallId: 'tc_edit_1',
+      status: 'completed',
+      resultContent: [{ type: 'text', text: 'Successfully replaced text in app.ts.' }],
+      resultDetails: null,
+      isError: false,
+      interrupted: false,
+      durationMs: 8,
+    });
+
+    // Sibling tool stayed `running` when process died
+    await toolCalls.insertPendingIgnoreConflict({
+      sessionId: 'sess_hard_crash',
+      assistantEntryId: astEntryId,
+      toolCallId: 'tc_search_1',
+      toolName: 'bash',
+      args: { command: 'curl https://example.com' },
+    });
+    await toolCalls.markRunning('sess_hard_crash', astEntryId, 'tc_search_1');
+
+    let execCount = 0;
+    let writeCount = 0;
+    const { sandbox } = createMemorySandbox(
+      { '/workspace/app.ts': 'v=2\n' },
+      async () => {
+        execCount += 1;
+        return { exitCode: 0, stdout: 'ran', stderr: '', timedOut: false, durationMs: 1 };
+      }
+    );
+    const origWrite = sandbox.writeFile.bind(sandbox);
+    sandbox.writeFile = async (p, c) => {
+      writeCount += 1;
+      return origWrite(p, c);
+    };
+
+    let capturedMessages: Array<Record<string, unknown>> = [];
+    const inspectStreamFn = ((model: any, context: { messages: Array<Record<string, unknown>> }) => {
+      capturedMessages = context.messages;
+      return makeAssistantStream(model, {
+        text: 'I see app.ts was already edited and the search was interrupted.',
+      });
+    }) as unknown as PiStreamFn;
+
+    const runner = createPiAgentRunner({
+      llmBaseUrl: 'http://127.0.0.1:19999/v1',
+      llmApiKey: 'test-key',
+      llmModel: 'mock-model',
+      streamFn: inspectStreamFn,
+    });
+
+    const result = await runner({
+      sessionId: 'sess_hard_crash',
+      prompt: 'Please continue from where you left off',
+      contextManager,
+      sandbox,
+      signal: new AbortController().signal,
+      onEvent: async () => {},
+    });
+
+    expect(result.outcome).toBe('completed');
+    // Neither crashed tool was automatically re-executed!
+    expect(execCount).toBe(0);
+    expect(writeCount).toBe(0);
+
+    const toolResultMessages = capturedMessages.filter((m) => m.role === 'toolResult') as Array<{
+      toolCallId: string;
+      isError: boolean;
+      content: Array<{ type: string; text?: string }>;
+    }>;
+    expect(toolResultMessages).toHaveLength(2);
+    expect(toolResultMessages[0].toolCallId).toBe('tc_edit_1');
+    expect(toolResultMessages[0].isError).toBe(false);
+    expect(toolResultMessages[0].content[0]?.text).toBe('Successfully replaced text in app.ts.');
+
+    expect(toolResultMessages[1].toolCallId).toBe('tc_search_1');
+    expect(toolResultMessages[1].isError).toBe(true);
+    expect(toolResultMessages[1].content[0]?.text).toBe(INTERRUPTED_TOOL_RESULT_TEXT);
+
+    // Repaired toolResult entries were also healed into session_context_entries
+    const persistedEntries = await contextEntries.listBySession('sess_hard_crash');
+    const persistedToolResults = persistedEntries.filter(
+      (e) =>
+        e.entryType === 'message' &&
+        (e.payload.message as { role?: string } | undefined)?.role === 'toolResult'
+    );
+    expect(persistedToolResults).toHaveLength(2);
+  });
+
+  it('handles dual-write failure (edit succeeded on disk but DB completeToolCall failed) without re-running edit on next turn', async () => {
+    const { sessions, toolCalls, contextManager } = await createDbHarness(500);
+    await sessions.insert({ id: 'sess_dual_write', createdAt: 1000, updatedAt: 1000 });
+
+    let writeCount = 0;
+    const { sandbox, files } = createMemorySandbox({
+      '/workspace/app.ts': 'export const version = 1;\n',
+    });
+    const origWrite = sandbox.writeFile.bind(sandbox);
+    sandbox.writeFile = async (p, c) => {
+      writeCount += 1;
+      return origWrite(p, c);
+    };
+
+    const runner1 = createPiAgentRunner({
+      llmBaseUrl: 'http://127.0.0.1:19999/v1',
+      llmApiKey: 'test-key',
+      llmModel: 'mock-model',
+      streamFn: createScriptedStreamFn([
+        {
+          toolCalls: [
+            {
+              id: 'tc_edit_dw',
+              name: 'edit',
+              arguments: { path: 'app.ts', oldText: 'version = 1', newText: 'version = 2' },
+            },
+          ],
+        },
+        { text: 'SHOULD_NOT_REACH' },
+      ]).streamFn,
+    });
+
+    // Fail DB write right when marking `tc_edit_dw` completed (after disk write already succeeded)
+    await expect(
+      runner1({
+        sessionId: 'sess_dual_write',
+        prompt: 'Bump version to 2',
+        contextManager,
+        sandbox,
+        signal: new AbortController().signal,
+        onEvent: async () => {},
+        onToolLifecycle: {
+          onAssistantToolCallsPending: async ({ piDelta, assistantEntryId, toolCalls: specs }) => {
+            const persisted = await contextManager.persistDeltaEntries(
+              'sess_dual_write',
+              piDelta.piSessionManager,
+              piDelta.committedEntryIds
+            );
+            for (const tc of specs) {
+              await toolCalls.insertPendingIgnoreConflict({
+                sessionId: 'sess_dual_write',
+                assistantEntryId,
+                toolCallId: tc.toolCallId,
+                toolName: tc.toolName,
+                args: tc.args,
+              });
+            }
+            return persisted;
+          },
+          onToolCallRunning: async ({ assistantEntryId, toolCallId }) => {
+            await toolCalls.markRunning('sess_dual_write', assistantEntryId, toolCallId);
+          },
+          onToolCallCompleted: async () => {
+            throw new Error('PG connection dropped before marking edit completed');
+          },
+          onInterruptPendingToolCalls: async () => {
+            // Simulate hard crash: DB row stays `running` (never marked completed or interrupted)
+          },
+        },
+      })
+    ).rejects.toThrow('PG connection dropped before marking edit completed');
+
+    // Disk was already modified, while DB tool_calls row stayed `running`
+    expect(files.get('/workspace/app.ts')).toBe('export const version = 2;\n');
+    expect(writeCount).toBe(1);
+    expect((await toolCalls.listBySession('sess_dual_write'))[0]?.status).toBe('running');
+
+    // Next turn after restart: does NOT re-run edit; LLM sees interrupted error and reads real disk state
+    let turn2Messages: Array<Record<string, unknown>> = [];
+    const runner2 = createPiAgentRunner({
+      llmBaseUrl: 'http://127.0.0.1:19999/v1',
+      llmApiKey: 'test-key',
+      llmModel: 'mock-model',
+      streamFn: ((model: any, context: { messages: Array<Record<string, unknown>> }) => {
+        turn2Messages = context.messages;
+        return makeAssistantStream(model, { text: 'Edit was interrupted; checking file next.' });
+      }) as unknown as PiStreamFn,
+    });
+
+    const res2 = await runner2({
+      sessionId: 'sess_dual_write',
+      prompt: 'Continue',
+      contextManager,
+      sandbox,
+      signal: new AbortController().signal,
+      onEvent: async () => {},
+    });
+
+    expect(res2.outcome).toBe('completed');
+    expect(writeCount).toBe(1); // Zero duplicate writes!
+    expect(files.get('/workspace/app.ts')).toBe('export const version = 2;\n');
+
+    const repairedEditResult = turn2Messages.find(
+      (m) => m.role === 'toolResult' && m.toolCallId === 'tc_edit_dw'
+    ) as { isError: boolean; content: Array<{ type: string; text?: string }> } | undefined;
+    expect(repairedEditResult?.isError).toBe(true);
+    expect(repairedEditResult?.content[0]?.text).toBe(INTERRUPTED_TOOL_RESULT_TEXT);
   });
 });

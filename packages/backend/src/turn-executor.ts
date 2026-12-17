@@ -426,6 +426,44 @@ export class TurnExecutor {
             turnNodeId,
             piDelta,
           }),
+        onToolLifecycle: {
+          onAssistantToolCallsPending: async ({ piDelta, assistantEntryId, toolCalls }) => {
+            const res = await this.taskCoordinator.recordAssistantToolCallsPending({
+              sessionId,
+              taskId,
+              turnNodeId,
+              piDelta,
+              assistantEntryId,
+              toolCalls,
+            });
+            return res.persistedContextEntries;
+          },
+          onToolCallRunning: async ({ assistantEntryId, toolCallId }) => {
+            await this.taskCoordinator.markToolCallRunning({
+              sessionId,
+              taskId,
+              turnNodeId,
+              assistantEntryId,
+              toolCallId,
+            });
+          },
+          onToolCallCompleted: async (input) => {
+            await this.taskCoordinator.completeToolCall({
+              sessionId,
+              taskId,
+              turnNodeId,
+              ...input,
+            });
+          },
+          onInterruptPendingToolCalls: async ({ errorMessage }) => {
+            await this.taskCoordinator.interruptActiveToolCalls({
+              sessionId,
+              taskId,
+              turnNodeId,
+              errorMessage,
+            });
+          },
+        },
         onTestRound: (round) => {
           this.safeMetric(() => this.metrics?.onTestRound?.(round));
         },

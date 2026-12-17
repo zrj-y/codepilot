@@ -10,12 +10,14 @@ import {
   type ToolResultEventResult,
 } from '@earendil-works/pi-coding-agent';
 import { WORKSPACE_ROOT } from './sandbox/docker-sandbox.js';
-import type {
-  ApprovalDecision,
-  ContextEntryRepository,
-  Database,
-  DrizzleDb,
-  SessionContextEntryRecord,
+import {
+  ToolCallRepository,
+  type ApprovalDecision,
+  type ContextEntryRepository,
+  type Database,
+  type DrizzleDb,
+  type SessionContextEntryRecord,
+  type ToolCallRecord,
 } from './storage/index.js';
 
 export const DEFAULT_SYSTEM_PROMPT =
@@ -27,6 +29,8 @@ export const DEFAULT_MAX_APPROVAL_META_CHARS = 1_000;
 
 export const PAUSED_SIBLING_TOOL_RESULT_TEXT =
   'Tool call was not executed because the turn paused for human approval on another tool call. Re-invoke this tool if it is still needed.';
+
+export const INTERRUPTED_TOOL_RESULT_TEXT = '[Tool execution was interrupted]';
 
 /**
  * Pi built-in tool names whose structured `details` payloads (e.g. edit diffs,
@@ -56,8 +60,19 @@ export type ContextEntryRepoLike = Pick<
   'insertIgnoreConflict' | 'findByEntryId' | 'listBySession'
 >;
 
+export type ToolCallRepoLike = Pick<
+  ToolCallRepository,
+  | 'insertPendingIgnoreConflict'
+  | 'markRunning'
+  | 'completeToolCall'
+  | 'markNonTerminalInterruptedBySession'
+  | 'listByAssistantEntry'
+  | 'listBySession'
+>;
+
 export interface ContextManagerOptions {
   contextEntryRepo: ContextEntryRepoLike;
+  toolCallRepo?: ToolCallRepoLike;
   db?: Database;
   systemPrompt?: string;
   maxToolOutputChars?: number;
@@ -72,10 +87,21 @@ export interface ContextExtensionOptions {
   ) => void | Promise<void>;
 }
 
+export interface HydratePiSessionOptions {
+  /**
+   * When true (default), inspects the hydrated active branch for unfinished assistant
+   * tool calls lacking persisted `toolResult` entries and repairs them using durable
+   * `tool_calls` rows (restoring completed results and mapping `pending`/`running`/interrupted
+   * calls to `"[Tool execution was interrupted]"` without re-executing them).
+   */
+  repairIncompleteTools?: boolean;
+}
+
 export interface HydratedPiSession {
   sessionManager: PiSessionManager;
   loadedEntryCount: number;
   loadedEntryIds: string[];
+  repairedToolCallIds: string[];
 }
 
 export interface ApprovalToolTarget {
@@ -652,6 +678,167 @@ export function isPausedSiblingPlaceholder(message: ToolResultMessagePayload): b
   return PAUSED_SIBLING_PLACEHOLDER_RE.test(text);
 }
 
+interface AssistantToolCallRef {
+  id: string;
+  name: string;
+}
+
+function extractAssistantToolCallRefs(content: unknown): AssistantToolCallRef[] {
+  if (!Array.isArray(content)) {
+    return [];
+  }
+  const refs: AssistantToolCallRef[] = [];
+  for (const block of content) {
+    if (
+      block &&
+      typeof block === 'object' &&
+      (block as { type?: unknown }).type === 'toolCall' &&
+      typeof (block as { id?: unknown }).id === 'string' &&
+      typeof (block as { name?: unknown }).name === 'string'
+    ) {
+      refs.push({
+        id: (block as { id: string }).id,
+        name: (block as { name: string }).name,
+      });
+    }
+  }
+  return refs;
+}
+
+/**
+ * Builds a `toolResult` message for an unfinished/dangling `toolCall` discovered on read:
+ * - Restores the persisted result if `tool_calls` recorded a non-interrupted terminal outcome.
+ * - Maps `pending`, `running`, `interrupted`, or missing rows to a synthetic error result
+ *   with `INTERRUPTED_TOOL_RESULT_TEXT` so the model is informed and never blindly re-runs tools.
+ */
+export function buildRepairedToolResultMessage(
+  toolCall: AssistantToolCallRef,
+  record?: ToolCallRecord | null
+): ToolResultMessagePayload {
+  if (
+    record &&
+    (record.status === 'completed' || (record.status === 'error' && !record.interrupted))
+  ) {
+    const restoredContent =
+      Array.isArray(record.resultContent) && record.resultContent.length > 0
+        ? (structuredClone(record.resultContent) as unknown as ToolResultMessagePayload['content'])
+        : [
+            {
+              type: 'text' as const,
+              text:
+                record.status === 'error'
+                  ? (record.errorMessage ?? 'Tool execution failed.')
+                  : '',
+            },
+          ];
+
+    return {
+      role: 'toolResult',
+      toolCallId: toolCall.id,
+      toolName: stripNullChars(toolCall.name),
+      content: restoredContent,
+      ...(record.resultDetails !== null && record.resultDetails !== undefined
+        ? {
+            details: structuredClone(
+              record.resultDetails
+            ) as ToolResultMessagePayload['details'],
+          }
+        : {}),
+      isError: record.status === 'error' ? true : Boolean(record.isError),
+      ...(typeof record.durationMs === 'number' ? { durationMs: record.durationMs } : {}),
+      timestamp: record.completedAt ?? record.updatedAt,
+    };
+  }
+
+  return {
+    role: 'toolResult',
+    toolCallId: toolCall.id,
+    toolName: stripNullChars(toolCall.name),
+    content: [{ type: 'text', text: INTERRUPTED_TOOL_RESULT_TEXT }],
+    isError: true,
+    timestamp: record?.updatedAt ?? Date.now(),
+  };
+}
+
+/**
+ * Pre-flight read-time repair over a message array (mirroring OpenCode's `toModelMessages`
+ * defensive fallback): guarantees that every non-error/non-aborted `assistant` `toolCall`
+ * is immediately followed by a paired `toolResult`, injecting `"[Tool execution was interrupted]"`
+ * (or a restored terminal `ToolCallRecord` when supplied) for any unmatched calls.
+ */
+export function repairUnmatchedToolCallsInMessages<TMessage extends { role: string }>(
+  messages: readonly TMessage[],
+  toolCallById?: ReadonlyMap<string, ToolCallRecord>
+): { messages: TMessage[]; modified: boolean; repairedToolCallIds: string[] } {
+  const repaired: TMessage[] = [];
+  const repairedToolCallIds: string[] = [];
+  let pendingToolCalls: AssistantToolCallRef[] = [];
+  let answeredIds = new Set<string>();
+  const heldSystemMessages: TMessage[] = [];
+  let modified = false;
+
+  const flushPending = () => {
+    if (pendingToolCalls.length > 0) {
+      for (const tc of pendingToolCalls) {
+        if (!answeredIds.has(tc.id)) {
+          repaired.push(
+            buildRepairedToolResultMessage(tc, toolCallById?.get(tc.id)) as unknown as TMessage
+          );
+          repairedToolCallIds.push(tc.id);
+          modified = true;
+        }
+      }
+      pendingToolCalls = [];
+      answeredIds = new Set<string>();
+    }
+    if (heldSystemMessages.length > 0) {
+      repaired.push(...heldSystemMessages);
+      heldSystemMessages.length = 0;
+    }
+  };
+
+  for (const msg of messages) {
+    if (msg.role === 'assistant') {
+      flushPending();
+      const assistantMsg = msg as unknown as {
+        stopReason?: string;
+        content?: unknown;
+      };
+      if (assistantMsg.stopReason !== 'error' && assistantMsg.stopReason !== 'aborted') {
+        const calls = extractAssistantToolCallRefs(assistantMsg.content);
+        if (calls.length > 0) {
+          pendingToolCalls = calls;
+          answeredIds = new Set<string>();
+        }
+      }
+      repaired.push(msg);
+    } else if (msg.role === 'toolResult') {
+      const trMsg = msg as unknown as { toolCallId?: unknown };
+      if (typeof trMsg.toolCallId === 'string') {
+        answeredIds.add(trMsg.toolCallId);
+      }
+      repaired.push(msg);
+    } else if (msg.role === 'system') {
+      if (pendingToolCalls.length > 0) {
+        heldSystemMessages.push(msg);
+      } else {
+        repaired.push(msg);
+      }
+    } else {
+      flushPending();
+      repaired.push(msg);
+    }
+  }
+
+  flushPending();
+
+  return {
+    messages: modified ? repaired : (messages as TMessage[]),
+    modified,
+    repairedToolCallIds,
+  };
+}
+
 function isSubsequentTurnBoundary(
   entry: SessionEntry,
   assistantToolCallIds: ReadonlySet<string>
@@ -768,6 +955,7 @@ function replaySameTurnEntry(
  */
 export class ContextManager {
   private readonly contextEntryRepo: ContextEntryRepoLike;
+  private readonly toolCallRepo?: ToolCallRepoLike;
   private readonly db?: Database;
   private readonly systemPrompt: string;
   private readonly maxToolOutputChars: number;
@@ -775,12 +963,26 @@ export class ContextManager {
 
   constructor(options: ContextManagerOptions) {
     this.contextEntryRepo = options.contextEntryRepo;
+    this.toolCallRepo =
+      options.toolCallRepo ?? (options.db ? new ToolCallRepository(options.db) : undefined);
     this.db = options.db;
     this.systemPrompt = options.systemPrompt ?? DEFAULT_SYSTEM_PROMPT;
     this.maxToolOutputChars = options.maxToolOutputChars ?? DEFAULT_MAX_TOOL_OUTPUT_CHARS;
     this.maxToolDetailsChars =
       options.maxToolDetailsChars ??
       Math.min(DEFAULT_MAX_TOOL_DETAILS_CHARS, this.maxToolOutputChars);
+  }
+
+  public getToolCallRepo(): ToolCallRepoLike | undefined {
+    return this.toolCallRepo;
+  }
+
+  public getMaxToolOutputChars(): number {
+    return this.maxToolOutputChars;
+  }
+
+  public getMaxToolDetailsChars(): number {
+    return this.maxToolDetailsChars;
   }
 
   /**
@@ -792,7 +994,9 @@ export class ContextManager {
 
   /**
    * Hydrates an in-memory Pi `SessionManager` from active (compaction-trimmed)
-   * PostgreSQL context entries.
+   * PostgreSQL context entries, and repairs any dangling/interrupted tail tool calls
+   * on read using durable `tool_calls` state (restoring completed tool results and
+   * mapping `pending`/`running`/interrupted calls to `"[Tool execution was interrupted]"`).
    *
    * Note: assumes the highest-`seq` persisted entry is the active branch leaf (see
    * `selectActiveContextRows`). Preserves POSIX sandbox `cwd` values (such as `/workspace`)
@@ -801,7 +1005,8 @@ export class ContextManager {
   public async hydratePiSession(
     sessionId: string,
     cwd = WORKSPACE_ROOT,
-    tx?: DrizzleDb
+    tx?: DrizzleDb,
+    options: HydratePiSessionOptions = {}
   ): Promise<HydratedPiSession> {
     const normalizedCwd = cwd.startsWith('/') ? path.posix.normalize(cwd) : cwd;
     const rows = await this.contextEntryRepo.listBySession(sessionId, tx);
@@ -824,10 +1029,71 @@ export class ContextManager {
       }
     }
 
+    const repairedToolCallIds: string[] = [];
+    if (options.repairIncompleteTools !== false) {
+      const branchEntries = sessionManager.getBranch();
+      let tailAssistantIdx = -1;
+
+      for (let i = branchEntries.length - 1; i >= 0; i -= 1) {
+        const entry = branchEntries[i];
+        if (entry.type === 'compaction' || entry.type === 'branch_summary') {
+          break;
+        }
+        if (entry.type === 'message') {
+          if (entry.message.role === 'assistant') {
+            tailAssistantIdx = i;
+            break;
+          }
+          if (entry.message.role !== 'toolResult') {
+            break;
+          }
+        }
+      }
+
+      if (tailAssistantIdx !== -1) {
+        const astEntry = branchEntries[tailAssistantIdx];
+        if (astEntry.type === 'message' && astEntry.message.role === 'assistant') {
+          const stopReason = (astEntry.message as { stopReason?: string }).stopReason;
+          if (stopReason !== 'error' && stopReason !== 'aborted') {
+            const toolCalls = extractAssistantToolCallRefs(astEntry.message.content);
+            if (toolCalls.length > 0) {
+              const answeredIds = new Set<string>();
+              for (let i = tailAssistantIdx + 1; i < branchEntries.length; i += 1) {
+                const entry = branchEntries[i];
+                if (entry.type === 'message' && entry.message.role === 'toolResult') {
+                  answeredIds.add(entry.message.toolCallId);
+                }
+              }
+
+              const missingCalls = toolCalls.filter((tc) => !answeredIds.has(tc.id));
+              if (missingCalls.length > 0) {
+                const storedToolCalls = this.toolCallRepo
+                  ? await this.toolCallRepo.listByAssistantEntry(sessionId, astEntry.id, tx)
+                  : [];
+                const byToolCallId = new Map<string, ToolCallRecord>(
+                  storedToolCalls.map((rec) => [rec.toolCallId, rec])
+                );
+
+                for (const tc of missingCalls) {
+                  const repairedMsg = buildRepairedToolResultMessage(
+                    tc,
+                    byToolCallId.get(tc.id)
+                  );
+                  sessionManager.appendMessage(repairedMsg);
+                  repairedToolCallIds.push(tc.id);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
     return {
       sessionManager,
       loadedEntryCount: activeRows.length,
       loadedEntryIds,
+      repairedToolCallIds,
     };
   }
 
@@ -969,6 +1235,14 @@ export class ContextManager {
     const maxDetailsChars = this.maxToolDetailsChars;
 
     return (pi: ExtensionAPI) => {
+      pi.on('context', (event) => {
+        const res = repairUnmatchedToolCallsInMessages(event.messages);
+        if (!res.modified) {
+          return undefined;
+        }
+        return { messages: res.messages };
+      });
+
       pi.on('tool_result', (event: ToolResultEvent): ToolResultEventResult | undefined => {
         const contentRes = truncateToolResultContent(event.content, maxOutputChars);
         const detailsRes = BUILTIN_PI_TOOL_NAMES.has(event.toolName)
@@ -1043,7 +1317,8 @@ export class ContextManager {
     const { sessionManager: piSessionManager, loadedEntryIds } = await this.hydratePiSession(
       input.sessionId,
       input.cwd ?? WORKSPACE_ROOT,
-      input.tx
+      input.tx,
+      { repairIncompleteTools: false }
     );
 
     const branchEntries = piSessionManager.getBranch();
