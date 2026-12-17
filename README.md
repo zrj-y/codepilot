@@ -71,7 +71,8 @@ codepilot/
 ├── SPEC.md                                     # 平台开发规格书
 ├── docs/
 │   ├── sse-and-redis-architecture.md           # Redis 机制与多实例 SSE 架构选型文档
-│   └── tool-crash-recovery-and-durable-research.md  # 多工具调用中断、崩溃恢复与开源 Durable 方案调研
+│   ├── tool-crash-recovery-and-durable-research.md  # 多工具调用中断、崩溃恢复与开源 Durable 方案调研
+│   └── event-sourcing-and-state-architecture.md     # Event Sourcing 与 Agent 状态存储架构调研（含 Pi SDK 集成分析）
 ├── .env.example                                # 环境变量配置模板
 ├── docker-compose.yml                          # 一键编排 (sandbox-builder + postgres + redis + backend + frontend)
 ├── deploy/
