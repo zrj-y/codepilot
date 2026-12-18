@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import type { ExtensionAPI, ExtensionToolContext } from '@earendil-works/pi-coding-agent';
 import {
   GithubMcpClient,
+  decodeGithubFileContent,
   loadAndCreateGithubMcpExtension,
   parseGithubRepoUrl,
   type McpClientLike,
@@ -44,6 +45,38 @@ describe('parseGithubRepoUrl', () => {
     expect(() => parseGithubRepoUrl('https://gitlab.com/acme/repo')).toThrow(/github\.com/);
     expect(() => parseGithubRepoUrl('https://github.com/only-owner')).toThrow(/Invalid GitHub/);
     expect(() => parseGithubRepoUrl('invalid-string')).toThrow(/Invalid GitHub/);
+  });
+});
+
+describe('decodeGithubFileContent', () => {
+  it('preserves already-decoded UTF-8 source code when server-github keeps encoding="base64"', () => {
+    const pySource = 'import pytest\n\nfrom src.coordinator import Coordinator\n\ndef test_basic():\n    assert True\n';
+    expect(
+      decodeGithubFileContent(pySource, 'base64', Buffer.byteLength(pySource, 'utf8'))
+    ).toBe(pySource);
+    expect(decodeGithubFileContent(pySource, 'base64')).toBe(pySource);
+
+    const utf8Source = '# 中文注释\nprint("你好")\n';
+    expect(
+      decodeGithubFileContent(utf8Source, 'base64', Buffer.byteLength(utf8Source, 'utf8'))
+    ).toBe(utf8Source);
+    expect(decodeGithubFileContent(utf8Source, 'base64')).toBe(utf8Source);
+
+    // Short 4-char ASCII words & literal base64 strings must not be corrupted
+    expect(decodeGithubFileContent('TODO', 'base64')).toBe('TODO');
+    expect(decodeGithubFileContent('AAAA', 'base64')).toBe('AAAA');
+    expect(decodeGithubFileContent('SGVsbG8gd29ybGQh', 'base64', 16)).toBe('SGVsbG8gd29ybGQh');
+  });
+
+  it('decodes genuine base64 payloads with or without expectedSize and line wrapping', () => {
+    const raw = 'def add(a, b):\n    return a + b\n';
+    const b64 = Buffer.from(raw, 'utf8').toString('base64');
+    const wrapped = `${b64.slice(0, 12)}\n${b64.slice(12)}\n`;
+
+    expect(decodeGithubFileContent(wrapped, 'base64', Buffer.byteLength(raw, 'utf8'))).toBe(raw);
+    expect(decodeGithubFileContent(wrapped, 'base64')).toBe(raw);
+    expect(decodeGithubFileContent('Cg==\n', 'base64', 1)).toBe('\n');
+    expect(decodeGithubFileContent('', 'base64', 0)).toBe('');
   });
 });
 
@@ -114,6 +147,43 @@ describe('GithubMcpClient', () => {
     expect(fetchedPaths).not.toContain('.git');
     expect(fetchedPaths).not.toContain('logo.png');
     expect(fetchedPaths).not.toContain('huge.txt');
+  });
+
+  it('does not double-decode files already decoded by @modelcontextprotocol/server-github', async () => {
+    const pyCode = 'import pytest\n\ndef test_tcc_basic():\n    assert 1 + 1 == 2\n';
+    const tree: Record<string, unknown> = {
+      '': [{ type: 'dir', name: 'tests', path: 'tests' }],
+      tests: [
+        {
+          type: 'file',
+          name: 'test_tcc_basic.py',
+          path: 'tests/test_tcc_basic.py',
+          size: Buffer.byteLength(pyCode, 'utf8'),
+        },
+      ],
+      'tests/test_tcc_basic.py': {
+        type: 'file',
+        name: 'test_tcc_basic.py',
+        path: 'tests/test_tcc_basic.py',
+        size: Buffer.byteLength(pyCode, 'utf8'),
+        encoding: 'base64',
+        content: pyCode,
+      },
+    };
+
+    const mockMcp: McpClientLike = {
+      listTools: vi.fn(async () => ({ tools: [] })),
+      callTool: vi.fn(async ({ arguments: args }: any) => ({
+        content: [{ type: 'text', text: JSON.stringify(tree[String(args?.path ?? '')]) }],
+      })),
+      close: vi.fn(async () => {}),
+    };
+
+    const client = new GithubMcpClient({ client: mockMcp });
+    const res = await client.fetchRepositoryFiles('zrj-y/mini-tcc-demo');
+    expect(res.files).toEqual({
+      'tests/test_tcc_basic.py': pyCode,
+    });
   });
 
   it('enforces maxFiles cap and marks truncated = true', async () => {

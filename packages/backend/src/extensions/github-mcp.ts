@@ -207,12 +207,60 @@ function isBinaryFile(filePath: string): boolean {
   return BINARY_EXTENSIONS.has(ext);
 }
 
-function decodeGithubFileContent(content: string, encoding?: string): string {
-  if (encoding === 'base64') {
-    const cleaned = content.replace(/\s+/g, '');
-    return Buffer.from(cleaned, 'base64').toString('utf8');
+const STRICT_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const DISALLOWED_CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+/**
+ * Decodes GitHub file content safely.
+ *
+ * `@modelcontextprotocol/server-github`'s `get_file_contents` decodes `content`
+ * from base64 to UTF-8 in place while keeping `encoding: "base64"` in the JSON
+ * payload. Decoding blindly would treat plain source code as base64 and corrupt
+ * every file into binary gibberish. Only base64-decode when the payload is
+ * genuinely base64-encoded.
+ */
+export function decodeGithubFileContent(
+  content: string,
+  encoding?: string,
+  expectedSize?: number
+): string {
+  if (encoding !== 'base64' || content.length === 0) {
+    return content;
   }
-  return content;
+
+  const hasExpectedSize =
+    typeof expectedSize === 'number' && Number.isFinite(expectedSize) && expectedSize >= 0;
+
+  // For any non-empty file, base64 is always strictly longer than the raw byte length,
+  // so an exact byte-length match proves `content` is already decoded UTF-8 text.
+  if (hasExpectedSize && Buffer.byteLength(content, 'utf8') === expectedSize) {
+    return content;
+  }
+
+  const cleaned = content.replace(/[\r\n]+/g, '');
+  if (cleaned.length === 0 || cleaned.length % 4 !== 0 || !STRICT_BASE64_RE.test(cleaned)) {
+    return content;
+  }
+
+  const decoded = Buffer.from(cleaned, 'base64');
+  if (decoded.toString('base64') !== cleaned) {
+    return content;
+  }
+
+  if (hasExpectedSize) {
+    return decoded.length === expectedSize ? decoded.toString('utf8') : content;
+  }
+
+  try {
+    const decodedText = STRICT_UTF8_DECODER.decode(decoded);
+    if (DISALLOWED_CONTROL_CHARS_RE.test(decodedText)) {
+      return content;
+    }
+    return decodedText;
+  } catch {
+    return content;
+  }
 }
 
 function toWorkspaceRelative(repoPath: string, startPath: string): string {
@@ -396,7 +444,8 @@ export class GithubMcpClient {
             if (typeof entry.content === 'string') {
               const text = decodeGithubFileContent(
                 entry.content,
-                typeof entry.encoding === 'string' ? entry.encoding : undefined
+                typeof entry.encoding === 'string' ? entry.encoding : undefined,
+                typeof entry.size === 'number' ? entry.size : undefined
               );
               if (Buffer.byteLength(text, 'utf8') <= maxFileBytes) {
                 files[toWorkspaceRelative(entryPath, startPath)] = text;
@@ -416,7 +465,8 @@ export class GithubMcpClient {
           if (!objPath || isBinaryFile(objPath)) return;
           const text = decodeGithubFileContent(
             obj.content,
-            typeof obj.encoding === 'string' ? obj.encoding : undefined
+            typeof obj.encoding === 'string' ? obj.encoding : undefined,
+            typeof obj.size === 'number' ? obj.size : undefined
           );
           if (Buffer.byteLength(text, 'utf8') <= maxFileBytes) {
             files[toWorkspaceRelative(objPath, startPath)] = text;
