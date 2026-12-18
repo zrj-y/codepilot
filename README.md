@@ -6,7 +6,7 @@ CodePilot 是一个基于 **[Pi Agent Harness](https://github.com/earendil-works
 
 > **需求解析 → 隔离沙盒编码 → 单测自动 Debug 循环 → Monaco 实时 Diff 审查 → 持久化高危审批 → GitHub PR 交付**
 
-![CodePilot 云端双栏 IDE 工作台运行效果](docs/images/workbench-demo.jpg)
+https://github.com/user-attachments/assets/04037883-3521-4751-b9dc-948b105f83c5
 
 ---
 

@@ -542,6 +542,99 @@ function ToolCallRow({ call }: { call: ToolCallActivity }) {
   );
 }
 
+function SystemLogCard({ message }: { message: MessageRecord }) {
+  const [expanded, setExpanded] = useState(false);
+
+  return (
+    <div className="rounded-lg border border-border/60 bg-secondary/40 text-xs text-muted-foreground">
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:text-foreground"
+      >
+        <span className="flex min-w-0 items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider">
+          {expanded ? (
+            <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+          )}
+          <ShieldCheck className="h-3 w-3 shrink-0 text-emerald-400" />
+          <span className="shrink-0">System / Approval Log</span>
+        </span>
+        <span className="shrink-0 font-mono text-[10px]">{formatTime(message.createdAt)}</span>
+      </button>
+      {expanded && (
+        <div className="max-h-56 overflow-y-auto border-t border-border/60 px-3 py-2 whitespace-pre-wrap break-words leading-relaxed">
+          {message.content}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SystemLogGroup({ messages }: { messages: MessageRecord[] }) {
+  const [expanded, setExpanded] = useState(false);
+
+  if (messages.length === 1) {
+    return <SystemLogCard message={messages[0]} />;
+  }
+
+  return (
+    <div className="rounded-lg border border-border/80 bg-background/60 text-xs text-muted-foreground">
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:text-foreground"
+      >
+        <span className="flex min-w-0 items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider">
+          {expanded ? (
+            <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+          )}
+          <ShieldCheck className="h-3 w-3 shrink-0 text-emerald-400" />
+          <span className="shrink-0">System / Approval Logs</span>
+        </span>
+        <span className="shrink-0 font-mono text-[10px]">{messages.length} logs</span>
+      </button>
+      {expanded && (
+        <div className="max-h-72 space-y-1.5 overflow-y-auto border-t border-border/60 p-2">
+          {messages.map((msg) => (
+            <SystemLogCard key={msg.id} message={msg} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+type MessageBlock =
+  | { kind: 'message'; message: MessageRecord }
+  | { kind: 'system_group'; id: string; messages: MessageRecord[] };
+
+function groupMessages(messages: MessageRecord[]): MessageBlock[] {
+  const blocks: MessageBlock[] = [];
+  let systemRun: MessageRecord[] = [];
+
+  const flush = () => {
+    if (systemRun.length > 0) {
+      blocks.push({ kind: 'system_group', id: `sys_${systemRun[0].id}`, messages: systemRun });
+      systemRun = [];
+    }
+  };
+
+  for (const msg of messages) {
+    if (msg.role === 'system') {
+      systemRun.push(msg);
+    } else {
+      flush();
+      blocks.push({ kind: 'message', message: msg });
+    }
+  }
+  flush();
+  return blocks;
+}
+
 function formatTime(ts: number): string {
   try {
     return new Date(ts).toLocaleTimeString([], {
@@ -608,6 +701,7 @@ export function ChatStream({
   const [prompt, setPrompt] = useState('');
   const [sending, setSending] = useState(false);
   const [thoughtExpanded, setThoughtExpanded] = useState(false);
+  const [toolsExpanded, setToolsExpanded] = useState(false);
   const feedRef = useRef<HTMLDivElement | null>(null);
   const stickyBottomRef = useRef(true);
 
@@ -751,17 +845,19 @@ export function ChatStream({
           </div>
         )}
 
-        {messages.map((msg) => {
+        {groupMessages(messages).map((block) => {
+          if (block.kind === 'system_group') {
+            return <SystemLogGroup key={block.id} messages={block.messages} />;
+          }
+          const msg = block.message;
           const isUser = msg.role === 'user';
-          const isSystem = msg.role === 'system';
           return (
             <div
               key={msg.id}
               className={cn(
                 'flex flex-col gap-1 rounded-lg border p-3 text-xs leading-relaxed',
                 isUser && 'ml-6 border-primary/30 bg-primary/10 text-foreground',
-                !isUser && !isSystem && 'mr-4 border-border bg-card text-foreground',
-                isSystem && 'border-border/60 bg-secondary/40 text-muted-foreground'
+                !isUser && 'mr-4 border-border bg-card text-foreground'
               )}
             >
               <div className="flex items-center justify-between gap-2 text-[10px] text-muted-foreground">
@@ -770,11 +866,6 @@ export function ChatStream({
                     <>
                       <User className="h-3 w-3 text-primary" />
                       You
-                    </>
-                  ) : isSystem ? (
-                    <>
-                      <ShieldCheck className="h-3 w-3 text-emerald-400" />
-                      System / Approval Log
                     </>
                   ) : (
                     <>
@@ -818,10 +909,35 @@ export function ChatStream({
         )}
 
         {toolCalls.length > 0 && (
-          <div className="space-y-1.5">
-            {toolCalls.map((call) => (
-              <ToolCallRow key={call.toolCallId} call={call} />
-            ))}
+          <div className="rounded-lg border border-border/80 bg-background/60">
+            <button
+              type="button"
+              onClick={() => setToolsExpanded((v) => !v)}
+              className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs text-muted-foreground hover:text-foreground"
+            >
+              <span className="flex items-center gap-1.5 font-medium">
+                {toolsExpanded ? (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5" />
+                )}
+                <Wrench className="h-3.5 w-3.5 text-primary" />
+                Tool Calls
+                {toolCalls.some((call) => call.status === 'running') && (
+                  <Loader2 className="h-3 w-3 animate-spin text-primary" />
+                )}
+              </span>
+              <span className="font-mono text-[10px]">
+                {toolCalls.length} {toolCalls.length === 1 ? 'call' : 'calls'}
+              </span>
+            </button>
+            {toolsExpanded && (
+              <div className="max-h-72 space-y-1.5 overflow-y-auto border-t border-border/60 p-2">
+                {toolCalls.map((call) => (
+                  <ToolCallRow key={call.toolCallId} call={call} />
+                ))}
+              </div>
+            )}
           </div>
         )}
 
