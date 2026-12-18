@@ -2,8 +2,8 @@
 
 # CodePilot
 
-**生产级云端自主编码 Agent 与安全隔离沙盒全栈平台**
-*Production-Grade Autonomous Coding Agent & Hardened Sandbox Platform*
+**云端自主编码 Agent 与安全隔离沙盒全栈平台**
+*Autonomous Coding Agent & Hardened Sandbox Platform*
 
 **简体中文** | [English](./README.en.md)
 
@@ -20,7 +20,7 @@
   覆盖从 <strong>需求解析 → 断网沙盒编码 → 单测自愈循环 → Monaco Diff 审查 → 持久化高危审批 → GitHub PR 交付</strong> 的完整工程闭环
 </p>
 
-[快速开始](#-快速开始) · [核心差异](#-为什么是-codepilot) · [系统架构](#-系统架构) · [深度架构文档](#-深度架构设计与调研文档) · [学习交流](#-学习交流与实战拆解)
+[快速开始](#-快速开始) · [核心设计](#-核心设计) · [系统架构](#-系统架构) · [深度架构文档](#-深度架构设计与调研文档) · [学习交流](#-学习交流与实战拆解)
 
 </div>
 
@@ -34,18 +34,18 @@ https://github.com/user-attachments/assets/04037883-3521-4751-b9dc-948b105f83c5
 
 ---
 
-## 🔥 为什么是 CodePilot？
+## 🧩 核心设计
 
-市面上大多数开源 Agent 项目停留在“单进程脚本 + 宿主机直接执行命令”的 Demo 阶段，难以经受生产环境的安全、高并发与故障恢复考验。CodePilot 从第一天起就按**云端生产级 Coding Agent（对标 Devin / Codex Cloud 底层架构）**标准设计：
+CodePilot 围绕云端 Coding Agent 在**执行安全、多实例扩展、长时审批与崩溃恢复**四个工程问题上的设计取舍如下：
 
-| 工程维度 | 常见开源 Agent Demo | CodePilot 生产级架构 |
-| :--- | :--- | :--- |
-| **执行安全隔离** | 宿主机直接 `exec()`，容易删库或泄露环境变量 | **Docker DooD + gVisor (`runsc`) 彻底断网沙盒** + Cgroups 资源封顶 + 宿主机 **GitHub MCP 代理**隔离外网权限 |
-| **水平扩展与推流** | 单进程内存保存状态，重启即丢，无法多实例部署 | **无状态多副本后端** + PostgreSQL 状态持久化 + **Redis Streams 滑窗 / 精准 Pub/Sub / Redlock** + SSE `Last-Event-ID` 断点续传 |
-| **高危人机协同** | 阻塞进程等待用户输入，超时或切实例直接中断 | **持久化 Human-in-the-Loop**：拦截高危命令与远程写操作，审批状态与工作区快照落库后立即释放计算资源，支持任意时间跨副本确定性恢复 |
-| **崩溃与容错恢复** | 工具中途崩溃造成 `toolCall` / `toolResult` 悬空死锁 | **工具级细粒度持久化 + 读取自愈修复 + 孤儿任务回收** + 连续单测失败熔断器，杜绝死循环烧 Token |
-| **上下文治理** | 历史消息无脑全量拼接，迅速爆窗且缓存命中率低 | 基于 **Pi Agent Harness** 维护持久化树状上下文，支持分支管理、自动摘要压缩（Compaction）与 Prompt Caching 友好前缀 |
-| **测试与可观测性** | 缺少测试或纯手写 Mock | 启动期 Fail-Fast 门禁 + `/health` + Prometheus `/metrics` + **PGlite 真实 PG 语义全栈自动化测试**（14 个单元测试套件 / 150+ 用例 + 崩溃恢复 E2E） |
+| 设计维度 | 实现方案 |
+| :--- | :--- |
+| **执行安全隔离** | **Docker DooD + gVisor (`runsc`) 彻底断网沙盒** + Cgroups 资源封顶 + 宿主机 **GitHub MCP 代理**隔离外网与凭证权限 |
+| **无状态多副本与推流** | **无状态多副本后端** + PostgreSQL 状态持久化 + **Redis Streams 滑窗 / 精准 Pub/Sub / Redlock** + SSE `Last-Event-ID` 断点续传 |
+| **持久化人机协同** | **Human-in-the-Loop**：拦截高危命令与远程写操作，审批状态与工作区快照落库后立即释放计算资源，支持任意时间跨副本确定性恢复 |
+| **崩溃恢复与熔断** | **工具级细粒度持久化 + 读取自愈修复 + 孤儿任务回收** + 连续单测失败熔断器，防止上下文损坏与死循环 |
+| **上下文治理** | 基于 **Pi Agent Harness** 维护持久化树状上下文，支持分支管理、自动摘要压缩（Compaction）与 Prompt Caching 友好前缀 |
+| **测试与可观测性** | 启动期 Fail-Fast 门禁 + `/health` + Prometheus `/metrics` + **PGlite 真实 PG 语义全栈自动化测试**（14 个单元测试套件 / 150+ 用例 + 崩溃恢复 E2E） |
 
 ---
 
@@ -325,12 +325,6 @@ CodePilot 的全部源码与架构调研文档均以 MIT 协议开源，欢迎�
 * **《从 0 到 1 打造生产级云端 Coding Agent》实战专栏**：[点击订阅](https://your-course-link)
 * **开发者交流群**：扫描下方二维码备注 `CodePilot` 加入
 -->
-
----
-
-## 📈 Star History
-
-[![Star History Chart](https://api.star-history.com/svg?repos=zrj-y/codepilot&type=Date)](https://star-history.com/#zrj-y/codepilot&Date)
 
 ---
 

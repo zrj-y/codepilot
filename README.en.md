@@ -2,7 +2,7 @@
 
 # CodePilot
 
-**Production-Grade Autonomous Coding Agent & Hardened Sandbox Platform**
+**Autonomous Coding Agent & Hardened Sandbox Platform**
 
 [简体中文](./README.md) | **English**
 
@@ -19,7 +19,7 @@
   Closed-loop autonomous engineering: <strong>Task Analysis → Air-Gapped Sandbox Coding → Unit-Test Self-Healing → Monaco Live Diff → Durable Human Approval → GitHub PR Delivery</strong>.
 </p>
 
-[Quick Start](#-quick-start) · [Why CodePilot](#-why-codepilot) · [Architecture](#-system-architecture) · [Deep-Dive Docs](#-architecture--engineering-deep-dives) · [Community](#-community--contributing)
+[Quick Start](#-quick-start) · [Core Design](#-core-design) · [Architecture](#-system-architecture) · [Deep-Dive Docs](#-architecture--engineering-deep-dives) · [Community](#-community--contributing)
 
 </div>
 
@@ -33,18 +33,18 @@ https://github.com/user-attachments/assets/04037883-3521-4751-b9dc-948b105f83c5
 
 ---
 
-## 🔥 Why CodePilot?
+## 🧩 Core Design
 
-Most open-source coding agents are single-process scripts running commands directly on the host machine. CodePilot is engineered from day one as a **cloud-native, production-grade Coding Agent platform** (comparable in architecture to Devin / Codex Cloud):
+CodePilot focuses on four engineering concerns of cloud coding agents: **sandbox isolation, horizontal scalability, durable approvals, and crash recovery**:
 
-| Dimension | Typical Agent Demos | CodePilot Production Architecture |
-| :--- | :--- | :--- |
-| **Execution Security** | Runs `exec()` directly on host; leaks secrets or corrupts files | **Docker DooD + gVisor (`runsc`) air-gapped sandboxes**, Cgroups resource caps, non-root execution, and **host-side GitHub MCP proxy** |
-| **Scale & Streaming** | Stateful single process; loses live state on restart | **Stateless multi-replica backend** + PostgreSQL persistence + **Redis Streams / Exact Pub/Sub / Redlock** + SSE `Last-Event-ID` resumable streaming |
-| **Human-in-the-Loop** | Blocks worker process waiting for input; dies on timeout/redeploy | **Durable Approvals**: intercepts dangerous commands & remote writes, persists approval + workspace snapshot, frees compute immediately, and resumes deterministically on any replica |
-| **Crash Recovery** | Mid-turn crash leaves dangling `toolCall` without `toolResult` | **Per-tool persistence, abort cleanup, read-time repair, orphan task recovery**, plus a consecutive unit-test failure circuit breaker |
-| **Context Governance** | Naive append-only prompt bloat with poor cache hit rate | **Pi Agent Harness** persistent tree-structured context, branching, automatic compaction, tool output truncation, and prompt-caching friendly prefixes |
-| **Testing & Ops** | Minimal tests or brittle mocks | Fail-Fast dependency gates, `/health`, Prometheus `/metrics`, graceful shutdown draining, and **PGlite real-Postgres automated tests** (14 unit suites / 150+ cases + crash-recovery E2E) |
+| Area | Implementation |
+| :--- | :--- |
+| **Execution Security** | **Docker DooD + gVisor (`runsc`) air-gapped sandboxes**, Cgroups resource caps, non-root execution, and a **host-side GitHub MCP proxy** separating credentials from code execution |
+| **Scale & Streaming** | **Stateless multi-replica backend** + PostgreSQL persistence + **Redis Streams / Exact Pub/Sub / Redlock** + SSE `Last-Event-ID` resumable streaming |
+| **Durable Human-in-the-Loop** | Intercepts dangerous commands & remote writes, persists approval state + workspace snapshot, releases compute immediately, and resumes deterministically on any replica |
+| **Crash Recovery & Guardrails** | **Per-tool persistence, abort cleanup, read-time repair, orphan task recovery**, plus a consecutive unit-test failure circuit breaker |
+| **Context Governance** | **Pi Agent Harness** persistent tree-structured context, branching, automatic compaction, tool output truncation, and prompt-caching friendly prefixes |
+| **Testing & Observability** | Fail-Fast dependency gates, `/health`, Prometheus `/metrics`, graceful shutdown draining, and **PGlite real-Postgres automated tests** (14 unit suites / 150+ cases + crash-recovery E2E) |
 
 ---
 
@@ -317,12 +317,6 @@ Contributions, issues, and architecture discussions are warmly welcome!
 * Found a bug or have a feature proposal? Open an [Issue](https://github.com/zrj-y/codepilot/issues).
 * Want to contribute code or docs? Fork the repo and submit a Pull Request.
 * Interested in in-depth architecture walkthroughs? **Star & Watch** this repository to follow upcoming deep-dive posts and releases.
-
----
-
-## 📈 Star History
-
-[![Star History Chart](https://api.star-history.com/svg?repos=zrj-y/codepilot&type=Date)](https://star-history.com/#zrj-y/codepilot&Date)
 
 ---
 
