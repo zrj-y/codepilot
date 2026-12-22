@@ -1,0 +1,15 @@
+id: py-bugfix-001-lru-cache
+title: Fix recency refresh and expired-entry eviction in TTLLRUCache
+language: python
+category: bugfix
+difficulty: medium
+timeoutSec: 120
+maxTurns: 12
+prompt: |
+  Fix the bugs in `lru_cache.py`:
+  1. Updating an existing key via `put()` must mark that key as most recently used and refresh its expiration timestamp.
+  2. Before evicting the least recently used live entry when at capacity, `put()` must purge expired entries (`now_ms >= expires_at`) so expired items never force eviction of live keys.
+
+  Run `python -m pytest tests/test_public.py` to verify your fix without changing the public API.
+publicTestCmd: python -m pytest tests/test_public.py
+hiddenTestCmd: python -m pytest tests/test_hidden.py
