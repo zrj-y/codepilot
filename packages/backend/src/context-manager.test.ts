@@ -516,6 +516,26 @@ describe('ContextManager', () => {
       expect(truncatedEmoji).toBe(truncatedEmoji.toWellFormed());
     });
 
+    it('preserves diagnostic/error lines from the omitted middle while strictly respecting maxChars', () => {
+      const infoLine = (i: number) =>
+        `[INFO] seq=${String(i).padStart(3, '0')} event_id=evt-${i} status=OK payload=xxxxxxxxxx`;
+      const lines = [
+        ...Array.from({ length: 100 }, (_, i) => infoLine(i + 1)),
+        '[ERROR] seq=101 currency=eur expected=2200 got=2000',
+        '[ERROR] seq=102 tz=-05:00 expected_day=2026-03-11 got_day=2026-03-10',
+        ...Array.from({ length: 100 }, (_, i) => infoLine(i + 103)),
+      ];
+      const noisyOutput = lines.join('\n');
+      const truncated = truncateToolOutput(noisyOutput, 2000);
+
+      expect(truncated.length).toBeLessThanOrEqual(2000);
+      expect(truncated).toContain('[ERROR] seq=101 currency=eur expected=2200 got=2000');
+      expect(truncated).toContain('[ERROR] seq=102 tz=-05:00 expected_day=2026-03-11 got_day=2026-03-10');
+      expect(truncated).toContain('preserved error lines');
+      expect(truncated).toContain('seq=001');
+      expect(truncated).toContain('seq=202');
+    });
+
     it('truncates multi-block tool_result content strictly within maxChars even when individual block shares hit 0', () => {
       const content: ToolResultEvent['content'] = [
         { type: 'text', text: 'X'.repeat(600) },

@@ -347,9 +347,37 @@ function safeSliceTail(str: string, maxUnits: number): string {
     : str.slice(start);
 }
 
+const DIAGNOSTIC_LINE_RE =
+  /(?:\[ERROR\]|\b(?:ERROR|FAILED|FAIL|Traceback|AssertionError|TypeError|ReferenceError|SyntaxError|ImportError|ModuleNotFoundError|Exception)\b|\bTS\d{4}\b)/;
+
+function extractDiagnosticExcerpt(middle: string, maxChars: number): string {
+  if (maxChars <= 0) {
+    return '';
+  }
+  const kept: string[] = [];
+  let used = 0;
+
+  for (const line of middle.split('\n')) {
+    if (!DIAGNOSTIC_LINE_RE.test(line)) {
+      continue;
+    }
+    const sep = kept.length > 0 ? 1 : 0;
+    const remaining = maxChars - used - sep;
+    if (remaining <= 0) {
+      break;
+    }
+    const clipped = line.length > remaining ? safeSliceHead(line, remaining) : line;
+    kept.push(clipped);
+    used += sep + clipped.length;
+  }
+
+  return kept.join('\n');
+}
+
 /**
- * Truncates oversized string output preserving head and tail while guaranteeing
- * the returned string length never exceeds `Math.max(0, maxChars)`.
+ * Truncates oversized string output preserving head and tail — plus any diagnostic/error
+ * lines from the omitted middle section — while guaranteeing the returned string length
+ * never exceeds `Math.max(0, maxChars)`.
  */
 export function truncateToolOutput(
   output: string,
@@ -365,6 +393,24 @@ export function truncateToolOutput(
   const maxMarker = `\n...[truncated ${output.length} chars]...\n`;
   if (maxChars <= maxMarker.length + 2) {
     return safeSliceHead(output, maxChars);
+  }
+
+  const diagHeader = '\n...[truncated; preserved error lines]...\n';
+  const diagTotalBudget = maxChars - diagHeader.length - maxMarker.length;
+  if (diagTotalBudget >= 20) {
+    const diagBudget = Math.floor(diagTotalBudget * 0.4);
+    const headBudget = Math.floor((diagTotalBudget - diagBudget) * 0.5);
+    const tailBudget = diagTotalBudget - diagBudget - headBudget;
+
+    const head = safeSliceHead(output, headBudget);
+    const tail = safeSliceTail(output, tailBudget);
+    const middle = output.slice(head.length, output.length - tail.length);
+    const excerpt = extractDiagnosticExcerpt(middle, diagBudget);
+
+    if (excerpt.length > 0) {
+      const omitted = Math.max(0, output.length - head.length - tail.length - excerpt.length);
+      return `${head}${diagHeader}${excerpt}\n...[truncated ${omitted} chars]...\n${tail}`;
+    }
   }
 
   const bodyBudget = maxChars - maxMarker.length;
