@@ -6,6 +6,7 @@ import type {
   LangfuseTool,
   ObservationLevel,
 } from '@langfuse/tracing';
+import type { CircuitBreakerEvent, TestRoundEvent } from '../extensions/sandbox-ext.js';
 
 interface AssistantMsgLike {
   role?: string;
@@ -32,14 +33,25 @@ export interface PiTraceExtensionOptions {
   defaultProvider?: string;
 }
 
+export interface PiTraceHandle {
+  extension: ExtensionFactory;
+  recordTestRound: (event: TestRoundEvent) => void;
+  recordCircuitBreaker: (
+    event: CircuitBreakerEvent,
+    action?: 'RESUME' | 'ABORT' | void
+  ) => void;
+  closeOpenSpans: () => void;
+}
+
 /**
  * Pi SDK lifecycle tracing adapter.
- * Maps Pi Agent events (`turn`, `message`, `tool_execution`, `compaction`) onto a root `LangfuseAgent`.
+ * Maps Pi Agent events (`turn`, `message`, `tool_execution`, `compaction`) and sandbox
+ * test/circuit-breaker events onto a root `LangfuseAgent`.
  */
 export function createPiTraceExtension(
   root: LangfuseAgent,
   options: PiTraceExtensionOptions = {}
-): { extension: ExtensionFactory; closeOpenSpans: () => void } {
+): PiTraceHandle {
   let turnIndex = 0;
   let activeTurn: LangfuseSpan | null = null;
   let activeGen: LangfuseGeneration | null = null;
@@ -207,6 +219,45 @@ export function createPiTraceExtension(
     });
   };
 
+  const recordTestRound = (event: TestRoundEvent) => {
+    parent().startObservation(
+      'test-round',
+      {
+        input: { command: event.command },
+        output: { passed: event.passed, exitCode: event.exitCode },
+        level: event.passed ? 'DEFAULT' : 'WARNING',
+        metadata: {
+          turnIndex,
+          consecutiveFailures: event.consecutiveFailures,
+          maxConsecutiveFailures: event.maxConsecutiveFailures,
+        },
+      },
+      { asType: 'event' }
+    );
+  };
+
+  const recordCircuitBreaker = (
+    event: CircuitBreakerEvent,
+    action?: 'RESUME' | 'ABORT' | void
+  ) => {
+    const resolvedAction = action ?? 'PAUSE';
+    parent().startObservation(
+      'circuit-breaker',
+      {
+        input: { command: event.command },
+        output: { action: resolvedAction },
+        level: 'ERROR',
+        statusMessage: `Circuit breaker tripped after ${event.consecutiveFailures}/${event.maxConsecutiveFailures} consecutive test failures.`,
+        metadata: {
+          turnIndex,
+          consecutiveFailures: event.consecutiveFailures,
+          maxConsecutiveFailures: event.maxConsecutiveFailures,
+        },
+      },
+      { asType: 'event' }
+    );
+  };
+
   const closeOpenSpans = () => {
     for (const { span, toolName } of activeTools.values()) {
       span.update({ level: 'WARNING', statusMessage: `Tool "${toolName}" interrupted.` });
@@ -221,5 +272,5 @@ export function createPiTraceExtension(
     activeTurn = null;
   };
 
-  return { extension, closeOpenSpans };
+  return { extension, recordTestRound, recordCircuitBreaker, closeOpenSpans };
 }

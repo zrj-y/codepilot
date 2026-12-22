@@ -147,6 +147,19 @@ describe('Langfuse v4 tracing + createPiTraceExtension', () => {
             toolName: 'bash',
             args: { command: 'npm test' },
           });
+          piTrace.recordTestRound({
+            command: 'npm test',
+            exitCode: 1,
+            passed: false,
+            consecutiveFailures: 5,
+            maxConsecutiveFailures: 5,
+          });
+          piTrace.recordCircuitBreaker({
+            command: 'npm test',
+            output: '1 failed',
+            consecutiveFailures: 5,
+            maxConsecutiveFailures: 5,
+          });
           await emit('tool_execution_end', {
             toolCallId: 'tc_1',
             toolName: 'bash',
@@ -180,6 +193,8 @@ describe('Langfuse v4 tracing + createPiTraceExtension', () => {
     const turnSpan = byName('turn-0');
     const genSpan = byName('llm-generation-turn-0');
     const toolSpan = byName('tool:bash');
+    const testRoundSpan = byName('test-round');
+    const circuitBreakerSpan = byName('circuit-breaker');
     const compactSpan = byName('context-compaction');
 
     expect(agentSpan?.attributes[LangfuseOtelSpanAttributes.OBSERVATION_TYPE]).toBe('agent');
@@ -192,6 +207,12 @@ describe('Langfuse v4 tracing + createPiTraceExtension', () => {
     expect(genSpan?.attributes[LangfuseOtelSpanAttributes.OBSERVATION_COMPLETION_START_TIME]).toBeTruthy();
     expect(toolSpan?.parentSpanContext?.spanId).toBe(turnSpan?.spanContext().spanId);
     expect(toolSpan?.attributes[LangfuseOtelSpanAttributes.OBSERVATION_LEVEL]).toBe('ERROR');
+    expect(testRoundSpan?.parentSpanContext?.spanId).toBe(turnSpan?.spanContext().spanId);
+    expect(testRoundSpan?.attributes[LangfuseOtelSpanAttributes.OBSERVATION_TYPE]).toBe('event');
+    expect(testRoundSpan?.attributes[LangfuseOtelSpanAttributes.OBSERVATION_LEVEL]).toBe('WARNING');
+    expect(circuitBreakerSpan?.parentSpanContext?.spanId).toBe(turnSpan?.spanContext().spanId);
+    expect(circuitBreakerSpan?.attributes[LangfuseOtelSpanAttributes.OBSERVATION_TYPE]).toBe('event');
+    expect(circuitBreakerSpan?.attributes[LangfuseOtelSpanAttributes.OBSERVATION_LEVEL]).toBe('ERROR');
     expect(compactSpan?.parentSpanContext?.spanId).toBe(agentSpan?.spanContext().spanId);
   });
 
@@ -279,7 +300,111 @@ describe('Langfuse v4 tracing + createPiTraceExtension', () => {
     );
     const agentSpan = spans.find((s) => s.name === 'codepilot.agent_run');
     const genSpan = spans.find((s) => s.name === 'llm-generation-turn-0');
+    expect(result.traceId).toBe(agentSpan?.spanContext().traceId);
     expect(agentSpan?.attributes[LangfuseOtelSpanAttributes.TRACE_SESSION_ID]).toBe('sess_e2e_lf');
     expect(genSpan?.attributes[LangfuseOtelSpanAttributes.OBSERVATION_INPUT]).toContain('Check status');
+
+    // When tracing is disabled, traceId is omitted.
+    setLangfuseTracerProvider(null);
+    const untraced = await runner({
+      sessionId: 'sess_e2e_lf',
+      prompt: 'Check again',
+      contextManager,
+      sandbox,
+      signal: new AbortController().signal,
+      onEvent: async () => {},
+    });
+    expect(untraced.outcome).toBe('completed');
+    expect(untraced.traceId).toBeUndefined();
+  });
+
+  it('records test-round and circuit-breaker events with traceId during a real Pi agent run', async () => {
+    const pglite = new PGlite();
+    openPgliteInstances.push(pglite);
+    const db = new Database({ drizzleDb: drizzle(pglite, { schema }) });
+    await db.init();
+
+    const sessions = new SessionRepository(db);
+    await sessions.insert({ id: 'sess_cb_lf', createdAt: 1000, updatedAt: 1000 });
+    const contextManager = new ContextManager({
+      contextEntryRepo: new ContextEntryRepository(db),
+      toolCallRepo: new ToolCallRepository(db),
+      db,
+    });
+
+    const sandbox: SandboxLike = {
+      commandTimeoutMs: 10_000,
+      async readFileOrNull() {
+        return null;
+      },
+      async writeFile() {},
+      async exec() {
+        return { exitCode: 1, stdout: '', stderr: 'AssertionError', timedOut: false, durationMs: 15 };
+      },
+    };
+
+    const exporter = new InMemorySpanExporter();
+    const handle = initLangfuseTracing({ spanExporter: exporter })!;
+    openHandles.push(handle);
+
+    const streamFn = vi.fn((model) => {
+      const toolCallMessage = {
+        role: 'assistant' as const,
+        content: [
+          { type: 'toolCall' as const, id: 'tc_test_1', name: 'bash', arguments: { command: 'npm test' } },
+        ],
+        api: model.api,
+        provider: model.provider,
+        model: model.id,
+        usage: {
+          input: 100,
+          output: 20,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 120,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: 'toolUse' as const,
+        timestamp: Date.now(),
+      };
+      return {
+        async *[Symbol.asyncIterator]() {
+          yield { type: 'start' as const, partial: { ...toolCallMessage, content: [] } };
+          yield { type: 'done' as const, reason: 'toolUse' as const, message: toolCallMessage };
+        },
+        async result() {
+          return toolCallMessage;
+        },
+      };
+    }) as unknown as PiStreamFn;
+
+    const runner = createPiAgentRunner({
+      llmApiKey: 'test-key',
+      llmBaseUrl: 'http://localhost:9999/v1',
+      llmModel: 'test-model',
+      maxConsecutiveTestFailures: 1,
+      streamFn,
+    });
+
+    const result = await runner({
+      sessionId: 'sess_cb_lf',
+      prompt: 'Run tests',
+      contextManager,
+      sandbox,
+      signal: new AbortController().signal,
+      onEvent: async () => {},
+    });
+
+    await handle.flush();
+
+    expect(result.outcome).toBe('circuit_breaker');
+    expect(result.traceId).toBeTruthy();
+
+    const spans = exporter.getFinishedSpans();
+    const testRound = spans.find((s) => s.name === 'test-round');
+    const cb = spans.find((s) => s.name === 'circuit-breaker');
+    expect(testRound?.spanContext().traceId).toBe(result.traceId);
+    expect(cb?.spanContext().traceId).toBe(result.traceId);
+    expect(cb?.attributes[LangfuseOtelSpanAttributes.OBSERVATION_LEVEL]).toBe('ERROR');
   });
 });

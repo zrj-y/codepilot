@@ -40,7 +40,10 @@ import {
 } from './extensions/security-ext.js';
 import { WORKSPACE_ROOT } from './sandbox/docker-sandbox.js';
 import { propagateAttributes, startActiveObservation } from '@langfuse/tracing';
-import { createPiTraceExtension } from './observability/pi-trace-extension.js';
+import {
+  createPiTraceExtension,
+  type PiTraceHandle,
+} from './observability/pi-trace-extension.js';
 import type {
   SessionContextEntryRecord,
   SseEventType,
@@ -132,6 +135,8 @@ export interface AgentRunResult {
   circuitBreakerEvent?: CircuitBreakerEvent;
   errorMessage?: string;
   piDelta?: PiDeltaEntriesInput;
+  /** Langfuse/OTEL trace ID when tracing is active for this run. */
+  traceId?: string;
 }
 
 export type AgentRunner = (ctx: AgentRunContext) => Promise<AgentRunResult>;
@@ -367,7 +372,7 @@ export function createPiAgentRunner(config: PiAgentRunnerConfig = {}): AgentRunn
   return async (ctx: AgentRunContext): Promise<AgentRunResult> => {
     const { modelRuntime, model: selectedModel } = await resolveModelRuntimeAndModel(config);
 
-    const executeRun = async (traceExtension?: ExtensionFactory): Promise<AgentRunResult> => {
+    const executeRun = async (piTrace?: PiTraceHandle): Promise<AgentRunResult> => {
     let interceptedApproval: PendingApprovalPayload | undefined;
     let trippedCircuitBreaker: CircuitBreakerEvent | undefined;
     let checkpointError: unknown;
@@ -388,10 +393,12 @@ export function createPiAgentRunner(config: PiAgentRunnerConfig = {}): AgentRunn
         void emit('file_diff', { ...diff }).catch(() => {});
       },
       onTestRound: (round) => {
+        piTrace?.recordTestRound(round);
         ctx.onTestRound?.(round);
       },
       onCircuitBreakerTripped: async (cbEvent) => {
         const action = await ctx.onCircuitBreakerTripped?.(cbEvent);
+        piTrace?.recordCircuitBreaker(cbEvent, action);
         if (action !== 'RESUME') {
           trippedCircuitBreaker = cbEvent;
         }
@@ -726,7 +733,7 @@ export function createPiAgentRunner(config: PiAgentRunnerConfig = {}): AgentRunn
         eagerPromptSyncExtension,
         toolLifecycleExtension,
         contextExt,
-        ...(traceExtension ? [traceExtension] : []),
+        ...(piTrace ? [piTrace.extension] : []),
       ],
       appendSystemPrompt: [ctx.contextManager.getStaticSystemPrompt()],
     });
@@ -1040,7 +1047,7 @@ export function createPiAgentRunner(config: PiAgentRunnerConfig = {}): AgentRunn
             });
 
             try {
-              const runResult = await executeRun(piTrace.extension);
+              const runResult = await executeRun(piTrace);
               trace.update({
                 output: {
                   outcome: runResult.outcome,
@@ -1056,7 +1063,7 @@ export function createPiAgentRunner(config: PiAgentRunnerConfig = {}): AgentRunn
                 statusMessage: runResult.errorMessage,
                 metadata: { outcome: runResult.outcome },
               });
-              return runResult;
+              return { ...runResult, traceId: trace.traceId };
             } finally {
               piTrace.closeOpenSpans();
             }
