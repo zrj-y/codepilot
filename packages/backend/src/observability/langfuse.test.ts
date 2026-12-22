@@ -20,6 +20,7 @@ import {
   schema,
 } from '../storage/index.js';
 import {
+  createLangfuseClient,
   initLangfuseTracing,
   loadLangfuseConfig,
   type LangfuseTracingHandle,
@@ -58,25 +59,43 @@ afterEach(async () => {
   }
 });
 
-describe('loadLangfuseConfig & initLangfuseTracing', () => {
-  it('returns null when keys are missing and parses env vars cleanly', () => {
-    expect(initLangfuseTracing(loadLangfuseConfig({}))).toBeNull();
+describe('loadLangfuseConfig, createLangfuseClient & initLangfuseTracing', () => {
+  it('uses the process environment only when no env is supplied', () => {
+    vi.stubEnv('NODE_ENV', 'production');
+    try {
+      expect(loadLangfuseConfig().environment).toBe('production');
+      expect(loadLangfuseConfig({}).environment).toBe('development');
+      expect(loadLangfuseConfig({ NODE_ENV: '  ' }).environment).toBe('development');
+      expect(loadLangfuseConfig({ NODE_ENV: ' staging ' }).environment).toBe('staging');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 
-    expect(
-      loadLangfuseConfig({
-        LANGFUSE_SECRET_KEY: 'sk-lf-test',
-        LANGFUSE_PUBLIC_KEY: 'pk-lf-test',
-        LANGFUSE_BASE_URL: 'https://us.cloud.langfuse.com',
-        LANGFUSE_RELEASE: 'v1.2.3',
-        NODE_ENV: 'production',
-      })
-    ).toMatchObject({
+  it('returns null when keys are missing and parses env vars cleanly', async () => {
+    expect(initLangfuseTracing(loadLangfuseConfig({}))).toBeNull();
+    expect(createLangfuseClient({})).toBeNull();
+    expect(createLangfuseClient({ secretKey: '   ', publicKey: 'pk-lf' })).toBeNull();
+
+    const parsed = loadLangfuseConfig({
+      LANGFUSE_SECRET_KEY: '  sk-lf-test  ',
+      LANGFUSE_PUBLIC_KEY: '  pk-lf-test  ',
+      LANGFUSE_BASE_URL: 'https://us.cloud.langfuse.com',
+      LANGFUSE_RELEASE: 'v1.2.3',
+      NODE_ENV: 'production',
+    });
+    expect(parsed).toMatchObject({
       secretKey: 'sk-lf-test',
       publicKey: 'pk-lf-test',
       baseUrl: 'https://us.cloud.langfuse.com',
       release: 'v1.2.3',
       environment: 'production',
     });
+
+    const client = createLangfuseClient(parsed);
+    expect(client).not.toBeNull();
+    expect(typeof client?.prompt.get).toBe('function');
+    await client?.shutdown();
   });
 });
 

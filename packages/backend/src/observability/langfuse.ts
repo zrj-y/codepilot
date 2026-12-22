@@ -1,3 +1,4 @@
+import { LangfuseClient } from '@langfuse/client';
 import { LangfuseSpanProcessor } from '@langfuse/otel';
 import { setLangfuseTracerProvider } from '@langfuse/tracing';
 import { context } from '@opentelemetry/api';
@@ -24,14 +25,35 @@ export interface LangfuseTracingHandle {
 
 let contextManagerInstalled = false;
 
-export function loadLangfuseConfig(env: NodeJS.ProcessEnv = process.env): LangfuseConfig {
+function normalizeLangfuseConfig(config: LangfuseConfig, defaultEnvironment?: string): LangfuseConfig {
   return {
-    secretKey: env.LANGFUSE_SECRET_KEY?.trim() || undefined,
-    publicKey: env.LANGFUSE_PUBLIC_KEY?.trim() || undefined,
-    baseUrl: env.LANGFUSE_BASE_URL?.trim() || DEFAULT_LANGFUSE_BASE_URL,
-    environment: env.NODE_ENV?.trim() || 'development',
-    release: env.LANGFUSE_RELEASE?.trim() || undefined,
+    secretKey: config.secretKey?.trim() || undefined,
+    publicKey: config.publicKey?.trim() || undefined,
+    baseUrl: config.baseUrl?.trim() || DEFAULT_LANGFUSE_BASE_URL,
+    environment: config.environment?.trim() || defaultEnvironment?.trim() || 'development',
+    release: config.release?.trim() || undefined,
+    spanExporter: config.spanExporter,
   };
+}
+
+export function loadLangfuseConfig(env: NodeJS.ProcessEnv = process.env): LangfuseConfig {
+  return normalizeLangfuseConfig({
+    secretKey: env.LANGFUSE_SECRET_KEY,
+    publicKey: env.LANGFUSE_PUBLIC_KEY,
+    baseUrl: env.LANGFUSE_BASE_URL,
+    environment: env.NODE_ENV,
+    release: env.LANGFUSE_RELEASE,
+  });
+}
+
+/**
+ * Creates a Langfuse API client when credentials are present; returns `null` when disabled.
+ */
+export function createLangfuseClient(config: LangfuseConfig = {}): LangfuseClient | null {
+  const { secretKey, publicKey, baseUrl } = normalizeLangfuseConfig(config);
+  if (!secretKey || !publicKey) return null;
+
+  return new LangfuseClient({ secretKey, publicKey, baseUrl });
 }
 
 /**
@@ -39,8 +61,9 @@ export function loadLangfuseConfig(env: NodeJS.ProcessEnv = process.env): Langfu
  * Returns `null` when disabled.
  */
 export function initLangfuseTracing(config: LangfuseConfig = {}): LangfuseTracingHandle | null {
-  const hasKeys = Boolean(config.secretKey && config.publicKey);
-  if (!hasKeys && !config.spanExporter) return null;
+  const { secretKey, publicKey, baseUrl, environment, release, spanExporter } =
+    normalizeLangfuseConfig(config, process.env.NODE_ENV);
+  if (!(secretKey && publicKey) && !spanExporter) return null;
 
   if (!contextManagerInstalled) {
     context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
@@ -48,13 +71,13 @@ export function initLangfuseTracing(config: LangfuseConfig = {}): LangfuseTracin
   }
 
   const processor = new LangfuseSpanProcessor({
-    publicKey: config.publicKey,
-    secretKey: config.secretKey,
-    baseUrl: config.baseUrl ?? DEFAULT_LANGFUSE_BASE_URL,
-    environment: config.environment ?? process.env.NODE_ENV ?? 'development',
-    release: config.release,
-    exporter: config.spanExporter,
-    ...(config.spanExporter ? { exportMode: 'immediate' as const } : {}),
+    publicKey,
+    secretKey,
+    baseUrl,
+    environment,
+    release,
+    exporter: spanExporter,
+    ...(spanExporter ? { exportMode: 'immediate' as const } : {}),
   });
 
   const provider = new BasicTracerProvider({ spanProcessors: [processor] });

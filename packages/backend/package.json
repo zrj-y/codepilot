@@ -14,6 +14,7 @@
   "dependencies": {
     "@earendil-works/pi-coding-agent": "latest",
     "@fastify/cors": "^10.0.1",
+    "@langfuse/client": "^6.2.0",
     "@langfuse/otel": "^6.2.0",
     "@langfuse/tracing": "^6.2.0",
     "@modelcontextprotocol/sdk": "^1.12.0",
