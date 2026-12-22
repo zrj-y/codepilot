@@ -1041,4 +1041,46 @@ describe('createPiAgentRunner (real Pi SDK headless integration)', () => {
     expect(repairedEditResult?.isError).toBe(true);
     expect(repairedEditResult?.content[0]?.text).toBe(INTERRUPTED_TOOL_RESULT_TEXT);
   });
+
+  it('applies systemPromptOverride, compactionSettings, and extraExtensions', async () => {
+    const { sessions, contextManager } = await createDbHarness(500);
+    await sessions.insert({ id: 'sess_overrides', createdAt: 1000, updatedAt: 1000 });
+    const { sandbox } = createMemorySandbox();
+
+    let seenContextJson = '';
+    const seenEvents: string[] = [];
+
+    const runner = createPiAgentRunner({
+      llmBaseUrl: 'http://127.0.0.1:19999/v1',
+      llmApiKey: 'test-key',
+      llmModel: 'mock-model',
+      systemPromptOverride: 'CUSTOM_SYSTEM_PROMPT_V2',
+      compactionSettings: { enabled: false, keepRecentTokens: 4_000 },
+      extraExtensions: [
+        (pi) => {
+          pi.on('turn_start', () => {
+            seenEvents.push('turn_start');
+          });
+        },
+      ],
+      streamFn: ((model: any, context: { messages: unknown[] }) => {
+        seenContextJson = JSON.stringify(context.messages);
+        return makeAssistantStream(model, { text: 'Done.' });
+      }) as unknown as PiStreamFn,
+    });
+
+    const result = await runner({
+      sessionId: 'sess_overrides',
+      prompt: 'Say hi',
+      contextManager,
+      sandbox,
+      signal: new AbortController().signal,
+      onEvent: async () => {},
+    });
+
+    expect(result.outcome).toBe('completed');
+    expect(seenContextJson).toContain('CUSTOM_SYSTEM_PROMPT_V2');
+    expect(seenContextJson).not.toContain(contextManager.getStaticSystemPrompt());
+    expect(seenEvents).toEqual(['turn_start']);
+  });
 });

@@ -64,10 +64,19 @@ export const DEFAULT_COMPACTION_SETTINGS = {
   keepRecentTokens: 20_000,
 } as const;
 
+export interface CompactionSettingsOverride {
+  enabled?: boolean;
+  reserveTokens?: number;
+  keepRecentTokens?: number;
+}
+
 export interface PiAgentRunnerConfig {
   llmApiKey?: string;
   llmBaseUrl?: string;
   llmModel?: string;
+  systemPromptOverride?: string;
+  compactionSettings?: CompactionSettingsOverride;
+  extraExtensions?: ExtensionFactory[];
   maxConsecutiveTestFailures?: number;
   maxSseToolOutputChars?: number;
   customSecurityRules?: SecurityRule[];
@@ -728,7 +737,7 @@ export function createPiAgentRunner(config: PiAgentRunnerConfig = {}): AgentRunn
     });
 
     const settingsManager = SettingsManager.inMemory({
-      compaction: { ...DEFAULT_COMPACTION_SETTINGS },
+      compaction: { ...DEFAULT_COMPACTION_SETTINGS, ...config.compactionSettings },
     });
 
     const resourceLoader = new DefaultResourceLoader({
@@ -747,9 +756,12 @@ export function createPiAgentRunner(config: PiAgentRunnerConfig = {}): AgentRunn
         eagerPromptSyncExtension,
         toolLifecycleExtension,
         contextExt,
+        ...(config.extraExtensions ?? []),
         ...(piTrace ? [piTrace.extension] : []),
       ],
-      appendSystemPrompt: [ctx.contextManager.getStaticSystemPrompt()],
+      appendSystemPrompt: [
+        config.systemPromptOverride ?? ctx.contextManager.getStaticSystemPrompt(),
+      ],
     });
     await resourceLoader.reload();
 
