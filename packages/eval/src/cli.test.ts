@@ -121,4 +121,40 @@ describe('@codepilot/eval CLI', () => {
     expect(buf.out.join('\n')).toContain('Run "baseline": 1/1 resolved.');
     expect(buf.out.join('\n')).toContain('Langfuse Experiment:');
   });
+
+  it('runs attribute subcommand, requires --run, and prints category distribution', async () => {
+    const missingRun = createBufferIo();
+    expect(await runCli(['attribute'], { io: missingRun.io })).toBe(1);
+    expect(missingRun.err.join('\n')).toContain('--run');
+
+    const buf = createBufferIo();
+    const attributeRun = vi.fn().mockResolvedValue({
+      runName: 'baseline2',
+      experimentId: 'exp-1',
+      totalItems: 2,
+      failedItems: 1,
+      failures: [
+        {
+          taskId: 'py-001',
+          itemId: 'item-1',
+          traceId: 'trace-1',
+          category: 'TEST_ASSERTION_FAILED',
+          reason: 'AssertionError',
+        },
+      ],
+      countsByCategory: { TEST_ASSERTION_FAILED: 1 },
+    });
+
+    const code = await runCli(['attribute', '--run', 'baseline2', '--dry-run'], {
+      io: buf.io,
+      attributeRun,
+    });
+
+    expect(code).toBe(0);
+    expect(attributeRun).toHaveBeenCalledWith({ runName: 'baseline2', dryRun: true });
+    expect(buf.out.join('\n')).toContain('[FAIL] py-001 -> TEST_ASSERTION_FAILED');
+    expect(buf.out.join('\n')).toContain(
+      'Attributed 1/2 failed items in run "baseline2" (TEST_ASSERTION_FAILED=1) [dry-run].'
+    );
+  });
 });

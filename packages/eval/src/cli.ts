@@ -14,6 +14,11 @@ import {
   validateBenchmarkTasks,
   type ValidateBenchmarkOptions,
 } from './benchmark/validator.js';
+import {
+  attributeExperimentRun,
+  type AttributeRunOptions,
+  type AttributeRunResult,
+} from './evaluator/attribution.js';
 import { runEvalSuite, type EvalSuiteResult, type RunEvalSuiteOptions } from './langfuse/sync.js';
 
 export const EVAL_COMMANDS = ['validate', 'run', 'attribute', 'gate'] as const;
@@ -28,6 +33,7 @@ export interface RunCliOptions {
   io?: CliIo;
   validateOptions?: ValidateBenchmarkOptions;
   runSuite?: (options: RunEvalSuiteOptions) => Promise<EvalSuiteResult>;
+  attributeRun?: (options: AttributeRunOptions) => Promise<AttributeRunResult>;
 }
 
 const DEFAULT_IO: CliIo = {
@@ -46,6 +52,7 @@ const HELP_TEXT = [
   '                      [--task <taskId>] [--model <id>] [--concurrency <n>]',
   '                      [--prompt-name <name> (--prompt-version <n> | --prompt-label <l>)]',
   '  attribute  Classify failures from a Langfuse experiment run',
+  '             Options: --run <name> [--experiment-id <id>] [--since <isoDate>] [--dry-run]',
   '  gate       Compare baseline vs candidate runs against release thresholds',
 ].join('\n');
 
@@ -184,6 +191,66 @@ async function runEvalCommand(
   }
 }
 
+async function runAttributeCommand(
+  args: string[],
+  io: CliIo,
+  attributeRunImpl?: (options: AttributeRunOptions) => Promise<AttributeRunResult>
+): Promise<number> {
+  const { values } = parseArgs({
+    args,
+    options: {
+      run: { type: 'string' },
+      'experiment-id': { type: 'string' },
+      since: { type: 'string' },
+      'dry-run': { type: 'boolean' },
+    },
+    strict: true,
+  });
+
+  const runName = values.run?.trim();
+  if (!runName) {
+    io.stderr('Missing required option: --run <name>');
+    return 1;
+  }
+
+  const options: AttributeRunOptions = {
+    runName,
+    ...(values['experiment-id'] ? { experimentId: values['experiment-id'] } : {}),
+    ...(values.since ? { fromStartTime: values.since } : {}),
+    ...(values['dry-run'] ? { dryRun: true } : {}),
+  };
+
+  let result: AttributeRunResult;
+  if (attributeRunImpl) {
+    result = await attributeRunImpl(options);
+  } else {
+    const lfClient = createLangfuseClient(loadLangfuseConfig());
+    if (!lfClient) {
+      io.stderr('Langfuse credentials are required for `eval:attribute` (set LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY).');
+      return 1;
+    }
+    try {
+      result = await attributeExperimentRun(lfClient, options);
+    } finally {
+      await lfClient.shutdown().catch(() => {});
+    }
+  }
+
+  for (const item of result.failures) {
+    io.stdout(`[FAIL] ${item.taskId} -> ${item.category} | ${item.reason}`);
+  }
+
+  const summary = Object.entries(result.countsByCategory)
+    .map(([category, count]) => `${category}=${count}`)
+    .join(', ');
+  const suffix = summary ? ` (${summary})` : '';
+  const dryTag = options.dryRun ? ' [dry-run]' : '';
+  io.stdout(
+    `Attributed ${result.failedItems}/${result.totalItems} failed items in run "${result.runName}"${suffix}${dryTag}.`
+  );
+  return 0;
+}
+
 export async function runCli(argv: string[], options: RunCliOptions = {}): Promise<number> {
   const io = options.io ?? DEFAULT_IO;
   const [command, ...rest] = argv;
@@ -215,6 +282,15 @@ export async function runCli(argv: string[], options: RunCliOptions = {}): Promi
   if (command === 'run') {
     try {
       return await runEvalCommand(rest, io, options.runSuite);
+    } catch (err) {
+      io.stderr(err instanceof Error ? err.message : String(err));
+      return 1;
+    }
+  }
+
+  if (command === 'attribute') {
+    try {
+      return await runAttributeCommand(rest, io, options.attributeRun);
     } catch (err) {
       io.stderr(err instanceof Error ? err.message : String(err));
       return 1;
