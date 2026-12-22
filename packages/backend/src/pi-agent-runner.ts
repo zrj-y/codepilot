@@ -39,6 +39,8 @@ import {
   type SecurityRule,
 } from './extensions/security-ext.js';
 import { WORKSPACE_ROOT } from './sandbox/docker-sandbox.js';
+import { propagateAttributes, startActiveObservation } from '@langfuse/tracing';
+import { createPiTraceExtension } from './observability/pi-trace-extension.js';
 import type {
   SessionContextEntryRecord,
   SseEventType,
@@ -365,6 +367,7 @@ export function createPiAgentRunner(config: PiAgentRunnerConfig = {}): AgentRunn
   return async (ctx: AgentRunContext): Promise<AgentRunResult> => {
     const { modelRuntime, model: selectedModel } = await resolveModelRuntimeAndModel(config);
 
+    const executeRun = async (traceExtension?: ExtensionFactory): Promise<AgentRunResult> => {
     let interceptedApproval: PendingApprovalPayload | undefined;
     let trippedCircuitBreaker: CircuitBreakerEvent | undefined;
     let checkpointError: unknown;
@@ -723,6 +726,7 @@ export function createPiAgentRunner(config: PiAgentRunnerConfig = {}): AgentRunn
         eagerPromptSyncExtension,
         toolLifecycleExtension,
         contextExt,
+        ...(traceExtension ? [traceExtension] : []),
       ],
       appendSystemPrompt: [ctx.contextManager.getStaticSystemPrompt()],
     });
@@ -1010,5 +1014,55 @@ export function createPiAgentRunner(config: PiAgentRunnerConfig = {}): AgentRunn
       assistantText,
       piDelta,
     };
+    };
+
+    return propagateAttributes(
+      { sessionId: ctx.sessionId, tags: ['codepilot'] },
+      () =>
+        startActiveObservation(
+          'codepilot.agent_run',
+          async (trace) => {
+            if (!trace.otelSpan.isRecording()) {
+              return executeRun();
+            }
+
+            trace.update({
+              input: { prompt: ctx.prompt },
+              metadata: {
+                model: selectedModel?.id ?? config.llmModel,
+                provider: selectedModel?.provider,
+              },
+            });
+
+            const piTrace = createPiTraceExtension(trace, {
+              defaultModel: selectedModel?.id ?? config.llmModel,
+              defaultProvider: selectedModel?.provider,
+            });
+
+            try {
+              const runResult = await executeRun(piTrace.extension);
+              trace.update({
+                output: {
+                  outcome: runResult.outcome,
+                  assistantText: runResult.assistantText,
+                  errorMessage: runResult.errorMessage,
+                },
+                level:
+                  runResult.outcome === 'failed'
+                    ? 'ERROR'
+                    : runResult.outcome === 'completed'
+                      ? 'DEFAULT'
+                      : 'WARNING',
+                statusMessage: runResult.errorMessage,
+                metadata: { outcome: runResult.outcome },
+              });
+              return runResult;
+            } finally {
+              piTrace.closeOpenSpans();
+            }
+          },
+          { asType: 'agent' }
+        )
+    );
   };
 }

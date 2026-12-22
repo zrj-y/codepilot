@@ -6,6 +6,12 @@ import { sql } from 'drizzle-orm';
 import type Docker from 'dockerode';
 import type { FastifyInstance } from 'fastify';
 import { GithubMcpClient } from './extensions/github-mcp.js';
+import {
+  initLangfuseTracing,
+  loadLangfuseConfig,
+  type LangfuseConfig,
+  type LangfuseTracingHandle,
+} from './observability/langfuse.js';
 import type { AgentRunner } from './pi-agent-runner.js';
 import {
   DEFAULT_IDLE_TIMEOUT_MS,
@@ -53,6 +59,7 @@ export interface BackendRuntimeConfig {
   llmBaseUrl?: string;
   llmModel?: string;
   githubToken?: string;
+  langfuse: LangfuseConfig;
   corsOrigin: boolean | string[];
   sseHeartbeatMs: number;
   reaperIntervalMs: number;
@@ -73,6 +80,7 @@ export interface StartBackendOptions {
   db?: Database;
   redis?: RedisConnection;
   githubClient?: GithubMcpClient;
+  langfuse?: LangfuseTracingHandle | null;
   sandboxFactory?: SandboxFactory;
   agentRunner?: AgentRunner;
   metrics?: MetricsProvider;
@@ -88,6 +96,7 @@ export interface RunningBackendHandle {
   readonly address: string;
   readonly app: FastifyInstance;
   readonly sessionManager: CodePilotSessionManager;
+  readonly langfuse: LangfuseTracingHandle | null;
   readonly db: Database;
   readonly redis: RedisConnection;
   close(reason?: string): Promise<void>;
@@ -149,6 +158,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Backend
   const llmBaseUrl = env.LLM_BASE_URL?.trim() || undefined;
   const llmModel = env.LLM_MODEL?.trim() || undefined;
   const githubToken = env.GITHUB_TOKEN?.trim() || undefined;
+  const langfuse = loadLangfuseConfig(env);
   const corsOrigin = parseCorsOrigin(env.CORS_ORIGIN);
 
   const sseHeartbeatMs = parseIntEnv(
@@ -198,6 +208,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Backend
     ...(llmBaseUrl ? { llmBaseUrl } : {}),
     ...(llmModel ? { llmModel } : {}),
     ...(githubToken ? { githubToken } : {}),
+    langfuse,
     corsOrigin,
     sseHeartbeatMs,
     reaperIntervalMs,
@@ -269,6 +280,8 @@ export async function startCodePilotBackend(
 
   let githubClient: GithubMcpClient | null = null;
   let ownsGithubClient = false;
+  let langfuseTracing: LangfuseTracingHandle | null = null;
+  let ownsLangfuseTracing = false;
   let sessionManager: CodePilotSessionManager | null = null;
   let app: FastifyInstance | null = null;
 
@@ -280,6 +293,10 @@ export async function startCodePilotBackend(
 
     ownsGithubClient = !options.githubClient;
     githubClient = options.githubClient ?? new GithubMcpClient({ token: config.githubToken });
+
+    ownsLangfuseTracing = options.langfuse === undefined;
+    langfuseTracing =
+      options.langfuse !== undefined ? options.langfuse : initLangfuseTracing(config.langfuse);
 
     const sandboxFactory: SandboxFactory =
       options.sandboxFactory ??
@@ -371,7 +388,7 @@ export async function startCodePilotBackend(
     }
 
     onLog(
-      `[CodePilot] Backend listening on ${address} (env=${config.nodeEnv}, sandboxRuntime=${config.sandboxRuntime})`
+      `[CodePilot] Backend listening on ${address} (env=${config.nodeEnv}, sandboxRuntime=${config.sandboxRuntime}, langfuse=${langfuseTracing ? 'enabled' : 'disabled'})`
     );
 
     let closePromise: Promise<void> | null = null;
@@ -412,6 +429,15 @@ export async function startCodePilotBackend(
           }
         }
 
+        if (ownsLangfuseTracing && langfuseTracing) {
+          try {
+            await langfuseTracing.shutdown();
+          } catch (err) {
+            errors.push(err);
+            onAlert('[ALERT][Langfuse] Error shutting down Langfuse tracing.', err);
+          }
+        }
+
         try {
           await redis.close();
         } catch (err) {
@@ -441,6 +467,7 @@ export async function startCodePilotBackend(
       address,
       app,
       sessionManager,
+      langfuse: langfuseTracing,
       db,
       redis,
       close,
@@ -455,6 +482,9 @@ export async function startCodePilotBackend(
     }
     if (ownsGithubClient && githubClient) {
       await githubClient.close().catch(() => {});
+    }
+    if (ownsLangfuseTracing && langfuseTracing) {
+      await langfuseTracing.shutdown().catch(() => {});
     }
     await redis.close().catch(() => {});
     await db.close().catch(() => {});

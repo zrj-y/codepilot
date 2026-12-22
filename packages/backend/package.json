@@ -14,7 +14,12 @@
   "dependencies": {
     "@earendil-works/pi-coding-agent": "latest",
     "@fastify/cors": "^10.0.1",
+    "@langfuse/otel": "^6.2.0",
+    "@langfuse/tracing": "^6.2.0",
     "@modelcontextprotocol/sdk": "^1.12.0",
+    "@opentelemetry/api": "^1.10.0",
+    "@opentelemetry/context-async-hooks": "^3.2.0",
+    "@opentelemetry/sdk-trace-base": "^2.12.0",
     "dockerode": "^4.0.4",
     "dotenv": "^16.4.7",
     "drizzle-orm": "^0.45.4",
