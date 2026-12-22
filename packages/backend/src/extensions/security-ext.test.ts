@@ -58,10 +58,30 @@ describe('assessToolCallRisk', () => {
     expect(assessToolCallRisk(makeBashEvent('rm -f important.ts'))?.ruleId).toBe(
       'bash_destructive_rm'
     );
+    expect(assessToolCallRisk(makeBashEvent('rm -rf /tmp'))?.ruleId).toBe('bash_destructive_rm');
+    expect(assessToolCallRisk(makeBashEvent('rm -rf /tmp/*'))?.ruleId).toBe('bash_destructive_rm');
+    expect(assessToolCallRisk(makeBashEvent('rm -rf /tmp/../workspace'))?.ruleId).toBe(
+      'bash_destructive_rm'
+    );
+    expect(assessToolCallRisk(makeBashEvent('rm -rf /tmp/ok /workspace/src'))?.ruleId).toBe(
+      'bash_destructive_rm'
+    );
+    expect(assessToolCallRisk(makeBashEvent('rm -rf /tmp/$DIR'))?.ruleId).toBe(
+      'bash_destructive_rm'
+    );
     expect(assessToolCallRisk(makeBashEvent('git clean -fd'))?.ruleId).toBe('bash_destructive_rm');
     expect(assessToolCallRisk(makeBashEvent('find . -name "*.tmp" -delete'))?.ruleId).toBe(
       'bash_destructive_rm'
     );
+  });
+
+  it('allows cleanup of concrete /tmp subpaths without traversal or wildcards', () => {
+    expect(assessToolCallRisk(makeBashEvent('rm -rf /tmp/inibuild'))).toBeNull();
+    expect(
+      assessToolCallRisk(
+        makeBashEvent('cd /workspace && rm -rf /tmp/inibuild && tsc --outDir /tmp/inibuild')
+      )
+    ).toBeNull();
   });
 
   it('flags .git directory mutations and git reset/config commands', () => {
@@ -250,7 +270,7 @@ describe('createSecurityExtension (stateless durable suspension)', () => {
         }),
     });
 
-    const failingCall = handler(makeBashEvent('rm -rf /tmp/x', 'tc_rm'));
+    const failingCall = handler(makeBashEvent('rm -rf /workspace/src', 'tc_rm'));
     let concurrentSettled = false;
     const concurrentSafePromise = handler(makeBashEvent('ls -la', 'tc_ls')).then((res) => {
       concurrentSettled = true;

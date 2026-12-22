@@ -62,6 +62,37 @@ function extractShellCommand(event: ToolCallEvent): string | null {
   return null;
 }
 
+const SAFE_TMP_SUBPATH_RE = /^\/tmp\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*\/?$/;
+const RM_FLAG_RE = /^-[a-zA-Z]+$|^--(?:recursive|force|dir|verbose)$/;
+const DESTRUCTIVE_RM_SEGMENT_RE =
+  /\brm\s+(?:[^\n;&|]*\s)?(?:-[a-zA-Z]*[rRfF][a-zA-Z]*|--(?:recursive|force))\b|\brm\s+[^\n;&|]*\*/;
+
+function isSafeTmpRmSegment(segment: string): boolean {
+  const tokens = segment.trim().split(/\s+/);
+  if (tokens[0] !== 'rm') return false;
+
+  const targets: string[] = [];
+  let endOfFlags = false;
+  for (let i = 1; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (!endOfFlags && tok === '--') {
+      endOfFlags = true;
+      continue;
+    }
+    if (!endOfFlags && RM_FLAG_RE.test(tok)) {
+      continue;
+    }
+    targets.push(tok);
+  }
+
+  if (targets.length === 0) return false;
+  return targets.every((target) => {
+    if (!SAFE_TMP_SUBPATH_RE.test(target)) return false;
+    const parts = target.split('/');
+    return !parts.includes('..') && !parts.includes('.');
+  });
+}
+
 export const DEFAULT_SECURITY_RULES: SecurityRule[] = [
   {
     id: 'bash_destructive_rm',
@@ -69,9 +100,12 @@ export const DEFAULT_SECURITY_RULES: SecurityRule[] = [
       const cmd = extractShellCommand(event);
       if (!cmd) return null;
 
+      const hasDestructiveRm = cmd
+        .split(/&&|\|\||[;\n|]/)
+        .some((seg) => DESTRUCTIVE_RM_SEGMENT_RE.test(seg) && !isSafeTmpRmSegment(seg));
+
       const isDestructive =
-        /\brm\s+(?:[^\n;&|]*\s)?(?:-[a-zA-Z]*[rRfF][a-zA-Z]*|--(?:recursive|force))\b/.test(cmd) ||
-        /\brm\s+[^\n;&|]*\*/.test(cmd) ||
+        hasDestructiveRm ||
         /\bgit\b[^\n;&|]*\bclean\b[^\n;&|]*-[a-zA-Z]*f/.test(cmd) ||
         /\bfind\b[^\n;&|]*\s-delete\b/.test(cmd) ||
         /\bshred\b/.test(cmd) ||
