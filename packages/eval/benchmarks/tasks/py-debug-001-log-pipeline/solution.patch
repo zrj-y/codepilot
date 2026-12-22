@@ -1,0 +1,31 @@
+diff --git a/pipeline/normalizer.py b/pipeline/normalizer.py
+index 3763e44..3abdd61 100644
+--- a/pipeline/normalizer.py
++++ b/pipeline/normalizer.py
+@@ -10,15 +10,23 @@ FX_RATES_TO_USD: dict[str, float] = {
+ 
+ 
+ def normalize_event(record: dict[str, Any]) -> dict[str, Any]:
+-    currency = str(record["currency"]).strip()
++    currency = str(record["currency"]).strip().upper()
+     rate = FX_RATES_TO_USD.get(currency, 1.0)
+     raw_cents = int(record["amount_cents"])
+     usd_cents = round(raw_cents * rate)
+-    utc_day = str(record["timestamp"])[:10]
++    kind = str(record.get("kind", "charge")).strip().lower()
++    if kind == "refund":
++        usd_cents = -abs(usd_cents)
++
++    ts_raw = str(record["timestamp"]).strip()
++    if ts_raw.endswith("Z"):
++        ts_raw = ts_raw[:-1] + "+00:00"
++    dt = datetime.fromisoformat(ts_raw).astimezone(timezone.utc)
++    utc_day = dt.strftime("%Y-%m-%d")
+ 
+     return {
+         "event_id": str(record["event_id"]),
+         "utc_day": utc_day,
+         "usd_cents": usd_cents,
+-        "kind": str(record.get("kind", "charge")),
++        "kind": kind,
+     }

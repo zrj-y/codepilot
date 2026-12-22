@@ -1,0 +1,15 @@
+id: ts-debug-001-order-pricing
+title: Fix multi-file discount, tax, and free-shipping bugs in order pricing engine
+language: typescript
+category: debug
+difficulty: hard
+timeoutSec: 180
+maxTurns: 16
+prompt: |
+  There are three pricing bugs in this checkout engine:
+  1. Percentage coupons with `maxDiscountCents` must cap the total coupon discount at `maxDiscountCents`. In addition, when a coupon specifies a non-empty `applicableCategories` list, the coupon discount must only apply to line items whose category is in `applicableCategories` (computed on their post-bulk-discount amounts, not the whole order subtotal).
+  2. Tax must be calculated on the post-discount taxable subtotal (after both bulk discounts and coupon discounts are deducted from each item), excluding any tax-exempt item categories, and rounded to the nearest integer cent.
+  3. The free-shipping threshold (`freeShippingThresholdCents`) must be evaluated against the post-discount subtotal (subtotal minus bulk discount and coupon discount), not the raw pre-discount subtotal.
+
+  Locate the relevant modules in the repository, fix all three bugs without breaking existing exports or tests, and verify your changes.
+testCmd: vitest run tests/smoke.test.ts tests/grading.test.ts

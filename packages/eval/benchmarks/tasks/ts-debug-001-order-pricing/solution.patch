@@ -1,0 +1,89 @@
+diff --git a/src/discounts/coupon-applier.ts b/src/discounts/coupon-applier.ts
+index 4a467b8..393c3a1 100644
+--- a/src/discounts/coupon-applier.ts
++++ b/src/discounts/coupon-applier.ts
+@@ -11,21 +11,32 @@ export function applyCouponDiscount(
+   lines: DiscountedLine[],
+   coupon: Coupon
+ ): CouponApplication {
+-  const totalAfterBulk = lines.reduce((sum, l) => sum + l.afterBulkCents, 0);
+-  if (totalAfterBulk <= 0) {
++  const allowedCategories =
++    coupon.applicableCategories && coupon.applicableCategories.length > 0
++      ? new Set(coupon.applicableCategories.map((c) => c.toLowerCase()))
++      : null;
++
++  const eligibleWeights = lines.map((l) =>
++    !allowedCategories || allowedCategories.has(l.item.category.toLowerCase())
++      ? l.afterBulkCents
++      : 0
++  );
++  const eligibleSubtotal = eligibleWeights.reduce((sum, w) => sum + w, 0);
++  if (eligibleSubtotal <= 0) {
+     return { totalDiscountCents: 0, perLineDiscountCents: lines.map(() => 0) };
+   }
+ 
+   let discount =
+     coupon.type === 'percent'
+-      ? roundCents((totalAfterBulk * coupon.value) / 100)
+-      : Math.min(coupon.value, totalAfterBulk);
++      ? roundCents((eligibleSubtotal * coupon.value) / 100)
++      : Math.min(coupon.value, eligibleSubtotal);
+ 
+-  discount = Math.max(0, Math.min(discount, totalAfterBulk));
+-  const perLineDiscountCents = allocateProportional(
+-    discount,
+-    lines.map((l) => l.afterBulkCents)
+-  );
++  if (coupon.type === 'percent' && coupon.maxDiscountCents !== undefined) {
++    discount = Math.min(discount, coupon.maxDiscountCents);
++  }
++
++  discount = Math.max(0, Math.min(discount, eligibleSubtotal));
++  const perLineDiscountCents = allocateProportional(discount, eligibleWeights);
+ 
+   return { totalDiscountCents: discount, perLineDiscountCents };
+ }
+diff --git a/src/pricing/invoice-builder.ts b/src/pricing/invoice-builder.ts
+index eb226c2..cbe5592 100644
+--- a/src/pricing/invoice-builder.ts
++++ b/src/pricing/invoice-builder.ts
+@@ -23,13 +23,13 @@ export function buildInvoice(order: OrderInput): Invoice {
+     order.region
+   );
+ 
++  const postDiscountSubtotal = Math.max(0, afterBulkSubtotal - couponDiscountCents);
+   const shippingCents = calculateShippingCents(
+-    subtotalCents,
++    postDiscountSubtotal,
+     order.freeShippingThresholdCents,
+     order.baseShippingCents
+   );
+ 
+-  const postDiscountSubtotal = Math.max(0, afterBulkSubtotal - couponDiscountCents);
+   const totalCents = postDiscountSubtotal + taxCents + shippingCents;
+ 
+   return {
+diff --git a/src/pricing/tax.ts b/src/pricing/tax.ts
+index e7a8cff..bfce267 100644
+--- a/src/pricing/tax.ts
++++ b/src/pricing/tax.ts
+@@ -12,15 +12,15 @@ export function computeTax(
+   perLineCouponDiscounts: number[],
+   region: string
+ ): TaxSummary {
+-  const hasCoupon = perLineCouponDiscounts.some((d) => d > 0);
+   let taxableSubtotalCents = 0;
+ 
+   for (let i = 0; i < lines.length; i += 1) {
+     const line = lines[i];
+-    if (!hasCoupon && isTaxExempt(line.item.category)) {
++    if (isTaxExempt(line.item.category)) {
+       continue;
+     }
+-    taxableSubtotalCents += Math.max(0, line.afterBulkCents);
++    const lineCoupon = perLineCouponDiscounts[i] ?? 0;
++    taxableSubtotalCents += Math.max(0, line.afterBulkCents - lineCoupon);
+   }
+ 
+   const taxCents = roundCents(taxableSubtotalCents * getTaxRate(region));

@@ -1,0 +1,16 @@
+id: py-bugfix-002-task-scheduler
+title: Fix cycle detection, concurrency limit, exponential backoff, and cascading cancellation in task scheduler
+language: python
+category: bugfix
+difficulty: hard
+timeoutSec: 180
+maxTurns: 16
+prompt: |
+  Fix all bugs in the deterministic job scheduler under `scheduler/`:
+  1. Cycle detection must detect arbitrary multi-node dependency cycles (not just self-loops) and raise `ValueError`.
+  2. Ready tasks must be dispatched by descending `priority` (tie-breaking by `task_id` ascending) and strictly respect `max_concurrency` per tick.
+  3. Retry policy must allow at most `max_retries` retries after the initial attempt (so `max_retries=2` means 3 total attempts) and compute exponential backoff `min(max_delay_ms, base_delay_ms * (2 ** (attempt - 1)))` where `attempt` is the 1-based failed attempt number.
+  4. When a task permanently fails after exhausting retries, all direct and transitive downstream dependent tasks must transition to `"cancelled"` instead of hanging in `"pending"`.
+
+  Run `python -m pytest tests/test_scheduler.py` to verify all tests pass without modifying the test suite.
+testCmd: python -m pytest tests/test_scheduler.py tests/test_grading.py

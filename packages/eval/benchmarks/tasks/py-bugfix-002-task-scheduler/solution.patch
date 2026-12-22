@@ -1,0 +1,91 @@
+diff --git a/scheduler/dag.py b/scheduler/dag.py
+index a7c022d..88c2570 100644
+--- a/scheduler/dag.py
++++ b/scheduler/dag.py
+@@ -15,12 +15,26 @@ class TaskSpec:
+ 
+ def detect_cycle(tasks: dict[str, TaskSpec]) -> None:
+     for task_id, spec in tasks.items():
+-        if task_id in spec.deps:
+-            raise ValueError(f"Dependency cycle detected involving {task_id}")
+         for dep in spec.deps:
+             if dep not in tasks:
+                 raise ValueError(f"Unknown dependency {dep} for task {task_id}")
+ 
++    state: dict[str, int] = {}  # 0/absent=unvisited, 1=visiting, 2=visited
++
++    def dfs(tid: str) -> None:
++        state[tid] = 1
++        for dep in tasks[tid].deps:
++            dep_state = state.get(dep, 0)
++            if dep_state == 1:
++                raise ValueError(f"Dependency cycle detected involving {dep}")
++            if dep_state == 0:
++                dfs(dep)
++        state[tid] = 2
++
++    for tid in tasks:
++        if state.get(tid, 0) == 0:
++            dfs(tid)
++
+ 
+ def select_ready_tasks(
+     tasks: dict[str, TaskSpec],
+@@ -37,5 +51,5 @@ def select_ready_tasks(
+         if all(status[dep] == "succeeded" for dep in spec.deps):
+             ready.append(task_id)
+ 
+-    ready.sort(key=lambda tid: (tasks[tid].priority, tid))
++    ready.sort(key=lambda tid: (-tasks[tid].priority, tid))
+     return ready
+diff --git a/scheduler/engine.py b/scheduler/engine.py
+index 86e29e5..6a1dc66 100644
+--- a/scheduler/engine.py
++++ b/scheduler/engine.py
+@@ -18,6 +18,15 @@ class SchedulerEngine:
+         self.tasks: dict[str, TaskSpec] = {t.task_id: t for t in tasks}
+         self.max_concurrency = max_concurrency
+ 
++    def _cancel_dependents(self, failed_id: str, status: dict[str, str]) -> None:
++        queue = [failed_id]
++        while queue:
++            current = queue.pop(0)
++            for tid, spec in self.tasks.items():
++                if status[tid] == "pending" and current in spec.deps:
++                    status[tid] = "cancelled"
++                    queue.append(tid)
++
+     def run(self) -> RunSummary:
+         detect_cycle(self.tasks)
+ 
+@@ -44,7 +53,7 @@ class SchedulerEngine:
+                 now_ms = min(future_times)
+                 continue
+ 
+-            batch = ready
++            batch = ready[: self.max_concurrency]
+             for tid in batch:
+                 spec = self.tasks[tid]
+                 attempts[tid] += 1
+@@ -60,6 +69,7 @@ class SchedulerEngine:
+                     ready_at[tid] = now_ms + delay
+                 else:
+                     status[tid] = "failed"
++                    self._cancel_dependents(tid, status)
+ 
+             now_ms += 1
+ 
+diff --git a/scheduler/retry.py b/scheduler/retry.py
+index 23f54ef..0e8d3e3 100644
+--- a/scheduler/retry.py
++++ b/scheduler/retry.py
+@@ -1,6 +1,7 @@
+ def can_retry(failed_attempt: int, max_retries: int) -> bool:
+-    return failed_attempt < max_retries
++    return failed_attempt <= max_retries
+ 
+ 
+ def next_retry_delay_ms(failed_attempt: int, base_delay_ms: int, max_delay_ms: int) -> int:
+-    return base_delay_ms * failed_attempt
++    delay = base_delay_ms * (2 ** (failed_attempt - 1))
++    return min(max_delay_ms, delay)

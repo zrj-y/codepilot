@@ -1,0 +1,19 @@
+id: ts-refactor-001-ini-parser
+title: Fix quoting, section merging, and chained variable interpolation in INI parser
+language: typescript
+category: refactor
+difficulty: hard
+timeoutSec: 180
+maxTurns: 16
+prompt: |
+  Fix all bugs and missing behaviors in the INI configuration parser under `src/` without changing the exported `parseIni` signature:
+  1. Inline comments (`#` or `;`) must only be stripped outside quoted values (`"..."` or `'...'`). Inside double-quoted strings, unescape `\"`, `\\`, `\n`, and `\t`; single-quoted strings are literal (no escape processing).
+  2. Keys appearing before any `[section]` header must be stored under the root section `""`. Repeated `[section]` headers must merge keys into the existing section (with duplicate keys using last-write-wins) rather than discarding earlier keys. Unclosed section headers like `[database` must throw an `Error`.
+  3. Variable interpolation (`${expr}`) in `src/resolver.ts`:
+     - Must support `${key}` (look up in current section first, then fall back to root section `""`) and cross-section references like `${db.host}` or dotted section names like `${db.primary.host}` (match the longest existing section name prefix!).
+     - Must support default values via `${expr:-fallback}` when the referenced key does not exist (the fallback itself may contain text, including empty string `${expr:-}`).
+     - Must support multi-step chained interpolation (`a` -> `b` -> `c`) across sections.
+     - Must throw an `Error` on circular references (e.g. `a` -> `b` -> `a`) or on undefined variables without a default.
+
+  There is no pre-existing test suite in the repository. Verify every edge case thoroughly before finishing, and leave the repository clean of temporary files.
+testCmd: vitest run tests/grading.test.ts

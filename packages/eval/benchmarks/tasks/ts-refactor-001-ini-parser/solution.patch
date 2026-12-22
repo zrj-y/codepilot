@@ -1,0 +1,196 @@
+diff --git a/src/lexer.ts b/src/lexer.ts
+index 69ecd54..207a806 100644
+--- a/src/lexer.ts
++++ b/src/lexer.ts
+@@ -1,18 +1,51 @@
+ export function stripComment(raw: string): string {
+-  const hashIdx = raw.indexOf('#');
+-  const semiIdx = raw.indexOf(';');
+-  let cut = raw.length;
+-  if (hashIdx >= 0) cut = Math.min(cut, hashIdx);
+-  if (semiIdx >= 0) cut = Math.min(cut, semiIdx);
+-  return raw.slice(0, cut).trim();
++  let quote: '"' | "'" | null = null;
++  for (let i = 0; i < raw.length; i += 1) {
++    const ch = raw[i];
++    if (quote === '"') {
++      if (ch === '\\' && i + 1 < raw.length) {
++        i += 1;
++        continue;
++      }
++      if (ch === '"') quote = null;
++    } else if (quote === "'") {
++      if (ch === "'") quote = null;
++    } else {
++      if (ch === '"' || ch === "'") {
++        quote = ch;
++      } else if (ch === '#' || ch === ';') {
++        return raw.slice(0, i).trim();
++      }
++    }
++  }
++  return raw.trim();
++}
++
++function unescapeDoubleQuoted(raw: string): string {
++  let out = '';
++  for (let i = 0; i < raw.length; i += 1) {
++    const ch = raw[i];
++    if (ch === '\\' && i + 1 < raw.length) {
++      const next = raw[i + 1];
++      if (next === '"') out += '"';
++      else if (next === '\\') out += '\\';
++      else if (next === 'n') out += '\n';
++      else if (next === 't') out += '\t';
++      else out += '\\' + next;
++      i += 1;
++    } else {
++      out += ch;
++    }
++  }
++  return out;
+ }
+ 
+ export function parseValue(rawValue: string): string {
+   const cleaned = stripComment(rawValue).trim();
+-  if (
+-    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+-    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+-  ) {
++  if (cleaned.startsWith('"') && cleaned.endsWith('"') && cleaned.length >= 2) {
++    return unescapeDoubleQuoted(cleaned.slice(1, -1));
++  }
++  if (cleaned.startsWith("'") && cleaned.endsWith("'") && cleaned.length >= 2) {
+     return cleaned.slice(1, -1);
+   }
+   return cleaned;
+diff --git a/src/parser.ts b/src/parser.ts
+index 0a05df1..4e3e41b 100644
+--- a/src/parser.ts
++++ b/src/parser.ts
+@@ -3,7 +3,7 @@ import type { IniDocument } from './types.js';
+ 
+ export function parseRawIni(input: string): IniDocument {
+   const doc: IniDocument = {};
+-  let currentSection: string | null = null;
++  let currentSection = '';
+ 
+   for (const rawLine of input.split(/\r?\n/)) {
+     const trimmed = rawLine.trim();
+@@ -13,11 +13,11 @@ export function parseRawIni(input: string): IniDocument {
+ 
+     if (trimmed.startsWith('[')) {
+       const header = stripComment(trimmed);
+-      if (header.endsWith(']')) {
+-        const name = header.slice(1, -1).trim();
+-        currentSection = name;
+-        doc[currentSection] = {};
++      if (!header.endsWith(']')) {
++        throw new Error(`Unclosed section header: ${rawLine}`);
+       }
++      currentSection = header.slice(1, -1).trim();
++      doc[currentSection] ??= {};
+       continue;
+     }
+ 
+@@ -25,12 +25,10 @@ export function parseRawIni(input: string): IniDocument {
+     if (eqIdx === -1) {
+       throw new Error(`Invalid INI line (missing "="): ${rawLine}`);
+     }
+-    if (currentSection === null) {
+-      continue;
+-    }
+ 
+     const key = rawLine.slice(0, eqIdx).trim();
+     const val = parseValue(rawLine.slice(eqIdx + 1));
++    doc[currentSection] ??= {};
+     doc[currentSection][key] = val;
+   }
+ 
+diff --git a/src/resolver.ts b/src/resolver.ts
+index d1daa5a..0d2ae3a 100644
+--- a/src/resolver.ts
++++ b/src/resolver.ts
+@@ -1,20 +1,72 @@
+ import type { IniDocument } from './types.js';
+ 
++function lookupRef(
++  doc: IniDocument,
++  currentSection: string,
++  ref: string
++): { section: string; key: string } | null {
++  if (doc[currentSection] && Object.prototype.hasOwnProperty.call(doc[currentSection], ref)) {
++    return { section: currentSection, key: ref };
++  }
++  if (doc[''] && Object.prototype.hasOwnProperty.call(doc[''], ref)) {
++    return { section: '', key: ref };
++  }
++
++  // Cross-section reference: match longest existing section prefix followed by "."
++  const sections = Object.keys(doc)
++    .filter((s) => s.length > 0)
++    .sort((a, b) => b.length - a.length);
++
++  for (const sec of sections) {
++    if (ref.startsWith(`${sec}.`)) {
++      const key = ref.slice(sec.length + 1);
++      if (Object.prototype.hasOwnProperty.call(doc[sec], key)) {
++        return { section: sec, key };
++      }
++    }
++  }
++  return null;
++}
++
+ export function resolveInterpolations(doc: IniDocument): IniDocument {
+-  const out: IniDocument = {};
++  const cache = new Map<string, string>();
++  const visiting = new Set<string>();
+ 
++  function resolveKey(section: string, key: string): string {
++    const id = `${section}::${key}`;
++    const cached = cache.get(id);
++    if (cached !== undefined) return cached;
++    if (visiting.has(id)) {
++      throw new Error(`Circular variable reference involving "${section ? `${section}.${key}` : key}"`);
++    }
++
++    visiting.add(id);
++    const raw = doc[section][key];
++    const resolved = raw.replace(/\$\{([^}]+)\}/g, (_match, expr: string) => {
++      const defaultIdx = expr.indexOf(':-');
++      const refName = (defaultIdx >= 0 ? expr.slice(0, defaultIdx) : expr).trim();
++      const hasDefault = defaultIdx >= 0;
++      const defaultValue = hasDefault ? expr.slice(defaultIdx + 2) : undefined;
++
++      const target = lookupRef(doc, section, refName);
++      if (!target) {
++        if (hasDefault) return defaultValue!;
++        throw new Error(`Undefined variable: ${refName}`);
++      }
++      return resolveKey(target.section, target.key);
++    });
++
++    visiting.delete(id);
++    cache.set(id, resolved);
++    return resolved;
++  }
++
++  const out: IniDocument = {};
+   for (const [section, entries] of Object.entries(doc)) {
+     out[section] = {};
+-    for (const [key, value] of Object.entries(entries)) {
+-      out[section][key] = value.replace(/\$\{([^}]+)\}/g, (_match, ref: string) => {
+-        const resolved = entries[ref.trim()];
+-        if (resolved === undefined) {
+-          throw new Error(`Undefined variable: ${ref}`);
+-        }
+-        return resolved;
+-      });
++    for (const key of Object.keys(entries)) {
++      out[section][key] = resolveKey(section, key);
+     }
+   }
+-
+   return out;
+ }

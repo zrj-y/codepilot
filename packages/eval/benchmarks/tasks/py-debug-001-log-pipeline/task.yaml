@@ -1,0 +1,12 @@
+id: py-debug-001-log-pipeline
+title: Diagnose mid-batch reconciliation anomalies in verbose ETL log pipeline
+language: python
+category: debug
+difficulty: hard
+timeoutSec: 180
+maxTurns: 14
+prompt: |
+  Running `python -m pytest -s tests/test_pipeline.py` fails batch reconciliation.
+  Diagnose the root causes from the pipeline logs and implementation under `pipeline/`, and fix all bugs in `pipeline/` without modifying `tests/test_pipeline.py`.
+  Verify that `python -m pytest -s tests/test_pipeline.py` passes cleanly.
+testCmd: python -m pytest tests/test_pipeline.py tests/test_grading.py
