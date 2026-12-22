@@ -1,0 +1,35 @@
+--- a/src/rate-limiter.ts
++++ b/src/rate-limiter.ts
+@@ -16,23 +16,25 @@
+ 
+   public check(key: string, now: number): RateLimitResult {
+     const windowStart = now - this.windowMs;
+-    const timestamps = (this.buckets.get(key) ?? []).filter((ts) => ts >= windowStart);
+-
+-    timestamps.push(now);
+-    this.buckets.set(key, timestamps);
+-
+-    if (timestamps.length > this.maxRequests) {
++    const timestamps = (this.buckets.get(key) ?? []).filter((ts) => ts > windowStart);
++
++    if (timestamps.length >= this.maxRequests) {
++      this.buckets.set(key, timestamps);
++      const oldest = timestamps[0];
+       return {
+         allowed: false,
+         remaining: 0,
+-        retryAfterMs: this.windowMs,
++        retryAfterMs: oldest + this.windowMs - now,
+       };
+     }
+ 
++    timestamps.push(now);
++    this.buckets.set(key, timestamps);
++
+     return {
+       allowed: true,
+       remaining: this.maxRequests - timestamps.length,
+       retryAfterMs: 0,
+     };
+   }
+ }

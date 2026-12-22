@@ -1,0 +1,16 @@
+id: ts-bugfix-001-rate-limiter
+title: Fix sliding window boundary and rejected-request accounting in RateLimiter
+language: typescript
+category: bugfix
+difficulty: medium
+timeoutSec: 120
+maxTurns: 12
+prompt: |
+  Fix the bugs in `src/rate-limiter.ts`:
+  1. Requests arriving at or after `timestamp - windowMs` (i.e. age >= `windowMs`) must be evicted from the sliding window, so a request arriving at exact boundary `t0 + windowMs` is allowed.
+  2. Rejected requests must NOT be recorded into the window history (otherwise rejected traffic extends the lockout).
+  3. When a request is rejected, `retryAfterMs` must equal the exact number of milliseconds until the oldest active timestamp expires (`oldest + windowMs - now`).
+
+  Run `vitest run tests/public.test.ts` to verify your fix without changing the public API.
+publicTestCmd: vitest run tests/public.test.ts
+hiddenTestCmd: vitest run tests/hidden.test.ts
