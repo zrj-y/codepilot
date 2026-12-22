@@ -18,15 +18,16 @@ afterEach(() => {
 function createTaskFixture(
   tasksRoot: string,
   id: string,
-  overrides: { yaml?: string; patch?: string; withHidden?: boolean } = {}
+  overrides: { yaml?: string; patch?: string } = {}
 ) {
   const taskDir = path.join(tasksRoot, id);
   mkdirSync(path.join(taskDir, 'repo/src'), { recursive: true });
-  if (overrides.withHidden !== false) {
-    mkdirSync(path.join(taskDir, 'hidden-tests'), { recursive: true });
-    writeFileSync(path.join(taskDir, 'hidden-tests/hidden.test.ts'), 'test("works", () => {});\n');
-  }
-  writeFileSync(path.join(taskDir, 'repo/src/index.ts'), 'export const add = (a: number, b: number) => a - b;\n');
+  mkdirSync(path.join(taskDir, 'grading'), { recursive: true });
+  writeFileSync(path.join(taskDir, 'grading/grading.test.ts'), 'test("works", () => {});\n');
+  writeFileSync(
+    path.join(taskDir, 'repo/src/index.ts'),
+    'export const add = (a: number, b: number) => a - b;\n'
+  );
   writeFileSync(
     path.join(taskDir, 'task.yaml'),
     overrides.yaml ??
@@ -37,13 +38,13 @@ function createTaskFixture(
         'category: bugfix',
         'difficulty: easy',
         'prompt: Fix add in src/index.ts',
-        'publicTestCmd: vitest run',
-        'hiddenTestCmd: vitest run hidden-tests/',
+        'testCmd: vitest run grading.test.ts',
       ].join('\n')
   );
   writeFileSync(
     path.join(taskDir, 'solution.patch'),
-    overrides.patch ?? '--- a/src/index.ts\n+++ b/src/index.ts\n@@ -1 +1 @@\n-export const add = (a: number, b: number) => a - b;\n+export const add = (a: number, b: number) => a + b;\n'
+    overrides.patch ??
+      '--- a/src/index.ts\n+++ b/src/index.ts\n@@ -1 +1 @@\n-export const add = (a: number, b: number) => a - b;\n+export const add = (a: number, b: number) => a + b;\n'
   );
   return taskDir;
 }
@@ -52,7 +53,7 @@ function makeExecResult(exitCode: number, overrides: Partial<ExecResult> = {}): 
   return { exitCode, stdout: '', stderr: '', timedOut: false, durationMs: 10, ...overrides };
 }
 
-describe('benchmark schema & loader', () => {
+describe('benchmark manifest & loader', () => {
   it('parses valid manifest with default timeoutSec and maxTurns, and rejects invalid fields', () => {
     const manifest = parseTaskManifest({
       id: 'ts-001',
@@ -61,8 +62,7 @@ describe('benchmark schema & loader', () => {
       category: 'bugfix',
       difficulty: 'medium',
       prompt: 'Fix it',
-      publicTestCmd: 'vitest run',
-      hiddenTestCmd: 'vitest run hidden/',
+      testCmd: 'vitest run',
     });
     expect(manifest.timeoutSec).toBe(180);
     expect(manifest.maxTurns).toBe(15);
@@ -80,10 +80,10 @@ describe('benchmark schema & loader', () => {
     expect(tasks).toHaveLength(1);
     expect(tasks[0].manifest.id).toBe('ts-bugfix-001');
     expect(Object.keys(tasks[0].repoFiles)).toEqual(['src/index.ts']);
-    expect(Object.keys(tasks[0].hiddenTestFiles)).toEqual(['hidden.test.ts']);
+    expect(Object.keys(tasks[0].gradingFiles)).toEqual(['grading.test.ts']);
 
     const mismatchedDir = createTaskFixture(root, 'dir-name', {
-      yaml: 'id: other-id\ntitle: t\nlanguage: python\ncategory: bugfix\ndifficulty: easy\nprompt: p\npublicTestCmd: pytest\nhiddenTestCmd: pytest\n',
+      yaml: 'id: other-id\ntitle: t\nlanguage: python\ncategory: bugfix\ndifficulty: easy\nprompt: p\ntestCmd: pytest\n',
     });
     expect(() => loadBenchmarkTask(mismatchedDir)).toThrow(/must match directory name/);
   });
@@ -112,7 +112,7 @@ describe('validateBenchmarkTask', () => {
     expect(res.valid).toBe(true);
     expect(sandbox.start).toHaveBeenCalledWith({
       ...task.repoFiles,
-      ...task.hiddenTestFiles,
+      ...task.gradingFiles,
     });
     expect(destroy).toHaveBeenCalledTimes(1);
   });

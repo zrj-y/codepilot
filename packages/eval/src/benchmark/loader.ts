@@ -40,20 +40,20 @@ export function loadBenchmarkTask(taskDir: string): BenchmarkTask {
   }
 
   const repoFiles = readDirectoryFiles(path.join(taskDir, 'repo'));
-  const hiddenTestFiles = readDirectoryFiles(path.join(taskDir, 'hidden-tests'));
+  const gradingFiles = readDirectoryFiles(path.join(taskDir, 'grading'));
   const solutionPatch = readFileSync(path.join(taskDir, 'solution.patch'), 'utf8');
 
   if (Object.keys(repoFiles).length === 0) {
     throw new Error(`${manifest.id}: "repo/" must not be empty.`);
   }
-  if (Object.keys(hiddenTestFiles).length === 0) {
-    throw new Error(`${manifest.id}: "hidden-tests/" must not be empty.`);
+  if (Object.keys(gradingFiles).length === 0) {
+    throw new Error(`${manifest.id}: "grading/" must not be empty.`);
   }
   if (!solutionPatch.trim()) {
     throw new Error(`${manifest.id}: "solution.patch" must not be empty.`);
   }
 
-  return { manifest, taskDir, repoFiles, hiddenTestFiles, solutionPatch };
+  return { manifest, taskDir, repoFiles, gradingFiles, solutionPatch };
 }
 
 export function loadBenchmarkTasks(tasksRoot: string, filterIds?: string[]): BenchmarkTask[] {

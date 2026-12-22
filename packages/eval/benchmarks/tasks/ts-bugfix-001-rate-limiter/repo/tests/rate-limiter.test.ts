@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { SlidingWindowRateLimiter } from '../src/rate-limiter.js';
 
-describe('SlidingWindowRateLimiter (public)', () => {
+describe('SlidingWindowRateLimiter', () => {
   it('enforces maxRequests within the active window', () => {
     const limiter = new SlidingWindowRateLimiter(2, 1000);
     expect(limiter.check('user-1', 100)).toEqual({ allowed: true, remaining: 1, retryAfterMs: 0 });

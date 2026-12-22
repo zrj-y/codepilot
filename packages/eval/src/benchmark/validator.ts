@@ -42,9 +42,9 @@ function summarizeOutput(res: ExecResult): string {
 
 /**
  * Validates a single benchmark task inside a fresh offline Docker sandbox:
- * 1. Initial `repo/` + `hidden-tests/` MUST fail `hiddenTestCmd`.
+ * 1. Initial `repo/` + `grading/` MUST fail `testCmd`.
  * 2. Applying `solution.patch` MUST succeed cleanly.
- * 3. Re-running `hiddenTestCmd` MUST pass with exit code 0.
+ * 3. Re-running `testCmd` MUST pass with exit code 0.
  */
 export async function validateBenchmarkTask(
   task: BenchmarkTask,
@@ -57,16 +57,16 @@ export async function validateBenchmarkTask(
   const sandbox = createSandbox(sessionId);
 
   try {
-    await sandbox.start({ ...task.repoFiles, ...task.hiddenTestFiles });
+    await sandbox.start({ ...task.repoFiles, ...task.gradingFiles });
 
-    const baseline = await sandbox.exec(task.manifest.hiddenTestCmd, { timeoutMs });
+    const baseline = await sandbox.exec(task.manifest.testCmd, { timeoutMs });
     if (baseline.timedOut) {
       return {
         taskId: task.manifest.id,
         valid: false,
         durationMs: Date.now() - startedAt,
         failureStage: 'baseline_timeout',
-        message: `Baseline hidden tests timed out after ${timeoutMs}ms.`,
+        message: `Baseline grading tests timed out after ${timeoutMs}ms.`,
       };
     }
     if (baseline.exitCode === 0) {
@@ -75,7 +75,7 @@ export async function validateBenchmarkTask(
         valid: false,
         durationMs: Date.now() - startedAt,
         failureStage: 'baseline_should_fail',
-        message: 'Baseline repo unexpectedly passed hiddenTestCmd before applying solution.patch.',
+        message: 'Baseline repo unexpectedly passed testCmd before applying solution.patch.',
       };
     }
 
@@ -94,7 +94,7 @@ export async function validateBenchmarkTask(
       };
     }
 
-    const solved = await sandbox.exec(task.manifest.hiddenTestCmd, { timeoutMs });
+    const solved = await sandbox.exec(task.manifest.testCmd, { timeoutMs });
     if (solved.exitCode !== 0 || solved.timedOut) {
       return {
         taskId: task.manifest.id,
@@ -102,8 +102,8 @@ export async function validateBenchmarkTask(
         durationMs: Date.now() - startedAt,
         failureStage: 'solution_failed',
         message: solved.timedOut
-          ? `Solution hidden tests timed out after ${timeoutMs}ms.`
-          : `Solution failed hiddenTestCmd (exit=${solved.exitCode}): ${summarizeOutput(solved)}`,
+          ? `Solution grading tests timed out after ${timeoutMs}ms.`
+          : `Solution failed testCmd (exit=${solved.exitCode}): ${summarizeOutput(solved)}`,
       };
     }
 

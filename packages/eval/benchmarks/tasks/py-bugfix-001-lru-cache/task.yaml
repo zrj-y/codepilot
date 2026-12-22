@@ -10,6 +10,5 @@ prompt: |
   1. Updating an existing key via `put()` must mark that key as most recently used and refresh its expiration timestamp.
   2. Before evicting the least recently used live entry when at capacity, `put()` must purge expired entries (`now_ms >= expires_at`) so expired items never force eviction of live keys.
 
-  Run `python -m pytest tests/test_public.py` to verify your fix without changing the public API.
-publicTestCmd: python -m pytest tests/test_public.py
-hiddenTestCmd: python -m pytest tests/test_hidden.py
+  Do not change the public API of `TTLLRUCache`.
+testCmd: python -m pytest tests/test_grading.py

@@ -26,9 +26,7 @@ export interface TaskRunResult {
   taskId: string;
   difficulty: TaskDifficulty;
   outcome: AgentRunOutcome | 'error';
-  publicPass: boolean;
-  hiddenPass: boolean;
-  pass: boolean;
+  resolved: boolean;
   durationMs: number;
   traceId?: string;
   errorMessage?: string;
@@ -98,17 +96,17 @@ function createMaxTurnsExtension(
   };
 }
 
-function summarizeExec(label: string, res: ExecResult): string {
+function summarizeExec(res: ExecResult): string {
   const output = [res.stdout, res.stderr].filter(Boolean).join('\n').trim();
   const clipped = output.length > 400 ? `${output.slice(0, 400)}...` : output;
   return res.timedOut
-    ? `${label}: timed out`
-    : `${label}: exit=${res.exitCode}${clipped ? ` | ${clipped}` : ''}`;
+    ? 'grading timed out'
+    : `exit=${res.exitCode}${clipped ? ` | ${clipped}` : ''}`;
 }
 
 /**
- * Executes one benchmark task in a fresh offline sandbox, then injects `hidden-tests/`
- * to grade public + hidden test suites. Always destroys the sandbox on exit.
+ * Executes one benchmark task in a fresh offline sandbox, then injects `grading/`
+ * tests to evaluate the final workspace. Always destroys the sandbox on exit.
  */
 export async function runBenchmarkTask(
   task: BenchmarkTask,
@@ -127,7 +125,7 @@ export async function runBenchmarkTask(
   timer.unref?.();
 
   try {
-    // Only mount repoFiles while the agent runs (never expose hidden-tests).
+    // Only mount repoFiles while the agent runs (never expose grading/).
     await sandbox.start(task.repoFiles);
 
     const runner =
@@ -160,42 +158,30 @@ export async function runBenchmarkTask(
       },
     });
 
-    // Inject hidden tests after agent finishes and grade both suites.
-    for (const [relPath, content] of Object.entries(task.hiddenTestFiles)) {
+    // Inject grading tests after agent finishes and evaluate the workspace.
+    for (const [relPath, content] of Object.entries(task.gradingFiles)) {
       await sandbox.writeFile(relPath, content);
     }
 
-    const publicRes = await sandbox.exec(manifest.publicTestCmd, { timeoutMs });
-    const hiddenRes = await sandbox.exec(manifest.hiddenTestCmd, { timeoutMs });
-
-    const publicPass = publicRes.exitCode === 0 && !publicRes.timedOut;
-    const hiddenPass = hiddenRes.exitCode === 0 && !hiddenRes.timedOut;
-    const pass = publicPass && hiddenPass;
-
-    const failures: string[] = [];
-    if (!publicPass) failures.push(summarizeExec('public', publicRes));
-    if (!hiddenPass) failures.push(summarizeExec('hidden', hiddenRes));
+    const gradeRes = await sandbox.exec(manifest.testCmd, { timeoutMs });
+    const resolved = gradeRes.exitCode === 0 && !gradeRes.timedOut;
 
     return {
       taskId: manifest.id,
       difficulty: manifest.difficulty,
       outcome: runResult.outcome,
-      publicPass,
-      hiddenPass,
-      pass,
+      resolved,
       durationMs: Date.now() - startedAt,
       ...(runResult.traceId ? { traceId: runResult.traceId } : {}),
       ...(runResult.errorMessage ? { errorMessage: runResult.errorMessage } : {}),
-      ...(failures.length > 0 ? { gradingSummary: failures.join('\n') } : {}),
+      ...(!resolved ? { gradingSummary: summarizeExec(gradeRes) } : {}),
     };
   } catch (err) {
     return {
       taskId: manifest.id,
       difficulty: manifest.difficulty,
       outcome: 'error',
-      publicPass: false,
-      hiddenPass: false,
-      pass: false,
+      resolved: false,
       durationMs: Date.now() - startedAt,
       errorMessage: err instanceof Error ? err.message : String(err),
     };

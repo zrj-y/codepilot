@@ -15,15 +15,14 @@ export interface BenchmarkTaskManifest {
   timeoutSec: number;
   maxTurns: number;
   prompt: string;
-  publicTestCmd: string;
-  hiddenTestCmd: string;
+  testCmd: string;
 }
 
 export interface BenchmarkTask {
   manifest: BenchmarkTaskManifest;
   taskDir: string;
   repoFiles: Record<string, string>;
-  hiddenTestFiles: Record<string, string>;
+  gradingFiles: Record<string, string>;
   solutionPatch: string;
 }
 
@@ -74,7 +73,6 @@ export function parseTaskManifest(raw: unknown): BenchmarkTaskManifest {
     timeoutSec: optionalPositiveInt(obj, 'timeoutSec', DEFAULT_TIMEOUT_SEC),
     maxTurns: optionalPositiveInt(obj, 'maxTurns', DEFAULT_MAX_TURNS),
     prompt: requireString(obj, 'prompt'),
-    publicTestCmd: requireString(obj, 'publicTestCmd'),
-    hiddenTestCmd: requireString(obj, 'hiddenTestCmd'),
+    testCmd: requireString(obj, 'testCmd'),
   };
 }

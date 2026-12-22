@@ -22,11 +22,7 @@ export interface EvalSuiteResult {
 
 function buildScoreEvaluations(output: TaskRunResult) {
   const comment = output.gradingSummary ?? output.errorMessage;
-  return [
-    { name: 'pass', value: output.pass ? 1 : 0, ...(comment ? { comment } : {}) },
-    { name: 'public_pass', value: output.publicPass ? 1 : 0 },
-    { name: 'hidden_pass', value: output.hiddenPass ? 1 : 0 },
-  ];
+  return [{ name: 'resolved', value: output.resolved ? 1 : 0, ...(comment ? { comment } : {}) }];
 }
 
 async function syncTasksToDataset(
@@ -56,7 +52,7 @@ async function syncTasksToDataset(
 
 /**
  * Runs benchmark tasks and, when a Langfuse client is configured, records the run as a
- * Langfuse Dataset Experiment with item-level `pass` / `public_pass` / `hidden_pass` scores.
+ * Langfuse Dataset Experiment with item-level `resolved` scores.
  */
 export async function runEvalSuite(options: RunEvalSuiteOptions): Promise<EvalSuiteResult> {
   const executeTask = options.runTask ?? runBenchmarkTask;

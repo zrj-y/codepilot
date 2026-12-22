@@ -25,6 +25,19 @@ function createBufferIo() {
   };
 }
 
+function writeMinimalTask(root: string, id: string) {
+  const taskDir = path.join(root, id);
+  mkdirSync(path.join(taskDir, 'repo'), { recursive: true });
+  mkdirSync(path.join(taskDir, 'grading'), { recursive: true });
+  writeFileSync(path.join(taskDir, 'repo/app.py'), 'def inc(x): return x\n');
+  writeFileSync(path.join(taskDir, 'grading/test_app.py'), 'from app import inc\n');
+  writeFileSync(
+    path.join(taskDir, 'task.yaml'),
+    `id: ${id}\ntitle: Fix inc\nlanguage: python\ncategory: bugfix\ndifficulty: easy\nprompt: Fix inc\ntestCmd: python -m pytest\n`
+  );
+  writeFileSync(path.join(taskDir, 'solution.patch'), '--- a/app.py\n+++ b/app.py\n');
+}
+
 describe('@codepilot/eval CLI', () => {
   it('prints usage help on empty args or --help', async () => {
     const empty = createBufferIo();
@@ -46,16 +59,7 @@ describe('@codepilot/eval CLI', () => {
   it('runs validate subcommand against a tasks directory and returns 0 when all pass', async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), 'codepilot-eval-cli-'));
     tempDirs.push(root);
-    const taskDir = path.join(root, 'py-001');
-    mkdirSync(path.join(taskDir, 'repo'), { recursive: true });
-    mkdirSync(path.join(taskDir, 'hidden-tests'), { recursive: true });
-    writeFileSync(path.join(taskDir, 'repo/app.py'), 'def inc(x): return x\n');
-    writeFileSync(path.join(taskDir, 'hidden-tests/test_app.py'), 'from app import inc\n');
-    writeFileSync(
-      path.join(taskDir, 'task.yaml'),
-      'id: py-001\ntitle: Fix inc\nlanguage: python\ncategory: bugfix\ndifficulty: easy\nprompt: Fix inc\npublicTestCmd: pytest\nhiddenTestCmd: pytest\n'
-    );
-    writeFileSync(path.join(taskDir, 'solution.patch'), '--- a/app.py\n+++ b/app.py\n');
+    writeMinimalTask(root, 'py-001');
 
     const buf = createBufferIo();
     const exec = vi
@@ -88,16 +92,7 @@ describe('@codepilot/eval CLI', () => {
 
     const root = mkdtempSync(path.join(os.tmpdir(), 'codepilot-eval-run-cli-'));
     tempDirs.push(root);
-    const taskDir = path.join(root, 'py-001');
-    mkdirSync(path.join(taskDir, 'repo'), { recursive: true });
-    mkdirSync(path.join(taskDir, 'hidden-tests'), { recursive: true });
-    writeFileSync(path.join(taskDir, 'repo/app.py'), 'def inc(x): return x\n');
-    writeFileSync(path.join(taskDir, 'hidden-tests/test_app.py'), 'from app import inc\n');
-    writeFileSync(
-      path.join(taskDir, 'task.yaml'),
-      'id: py-001\ntitle: Fix inc\nlanguage: python\ncategory: bugfix\ndifficulty: easy\nprompt: Fix inc\npublicTestCmd: pytest\nhiddenTestCmd: pytest\n'
-    );
-    writeFileSync(path.join(taskDir, 'solution.patch'), '--- a/app.py\n+++ b/app.py\n');
+    writeMinimalTask(root, 'py-001');
 
     const buf = createBufferIo();
     const runSuite = vi.fn().mockResolvedValue({
@@ -106,9 +101,7 @@ describe('@codepilot/eval CLI', () => {
           taskId: 'py-001',
           difficulty: 'easy',
           outcome: 'completed',
-          publicPass: true,
-          hiddenPass: true,
-          pass: true,
+          resolved: true,
           durationMs: 120,
         },
       ],
@@ -125,7 +118,7 @@ describe('@codepilot/eval CLI', () => {
       expect.objectContaining({ datasetName: 'codepilot-bench', runName: 'baseline' })
     );
     expect(buf.out.join('\n')).toContain('[PASS] py-001');
-    expect(buf.out.join('\n')).toContain('Run "baseline": 1/1 passed.');
+    expect(buf.out.join('\n')).toContain('Run "baseline": 1/1 resolved.');
     expect(buf.out.join('\n')).toContain('Langfuse Experiment:');
   });
 });

@@ -13,12 +13,11 @@ const sampleTask: BenchmarkTask = {
     timeoutSec: 120,
     maxTurns: 12,
     prompt: 'Fix cache',
-    publicTestCmd: 'python -m pytest tests/test_public.py',
-    hiddenTestCmd: 'python -m pytest tests/test_hidden.py',
+    testCmd: 'python -m pytest tests/test_grading.py',
   },
   taskDir: '/tmp/py-001',
   repoFiles: { 'lru_cache.py': '' },
-  hiddenTestFiles: { 'tests/test_hidden.py': '' },
+  gradingFiles: { 'tests/test_grading.py': '' },
   solutionPatch: '--- a/lru_cache.py\n+++ b/lru_cache.py\n',
 };
 
@@ -28,9 +27,7 @@ describe('runEvalSuite', () => {
       taskId: 'py-001',
       difficulty: 'medium',
       outcome: 'completed',
-      publicPass: true,
-      hiddenPass: true,
-      pass: true,
+      resolved: true,
       durationMs: 42,
     }));
 
@@ -48,7 +45,7 @@ describe('runEvalSuite', () => {
     expect(suite.experimentUrl).toBeUndefined();
   });
 
-  it('syncs dataset items, runs Langfuse experiment, and emits pass/public_pass/hidden_pass scores', async () => {
+  it('syncs dataset items, runs Langfuse experiment, and emits resolved score', async () => {
     const datasetCreate = vi.fn().mockResolvedValue({});
     const createItem = vi.fn().mockResolvedValue({});
     const datasetGet = vi.fn().mockResolvedValue({
@@ -81,11 +78,9 @@ describe('runEvalSuite', () => {
         taskId: 'py-001',
         difficulty: 'medium',
         outcome: 'completed',
-        publicPass: true,
-        hiddenPass: false,
-        pass: false,
+        resolved: false,
         durationMs: 100,
-        gradingSummary: 'hidden: exit=1',
+        gradingSummary: 'exit=1 | AssertionError',
       })),
     });
 
@@ -96,9 +91,7 @@ describe('runEvalSuite', () => {
     expect(suite.experimentId).toBe('exp-123');
     expect(suite.experimentUrl).toContain('exp-123');
     expect(emittedScores).toEqual([
-      { name: 'pass', value: 0, comment: 'hidden: exit=1' },
-      { name: 'public_pass', value: 1 },
-      { name: 'hidden_pass', value: 0 },
+      { name: 'resolved', value: 0, comment: 'exit=1 | AssertionError' },
     ]);
   });
 });

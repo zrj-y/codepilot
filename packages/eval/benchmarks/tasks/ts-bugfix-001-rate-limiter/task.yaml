@@ -11,6 +11,5 @@ prompt: |
   2. Rejected requests must NOT be recorded into the window history (otherwise rejected traffic extends the lockout).
   3. When a request is rejected, `retryAfterMs` must equal the exact number of milliseconds until the oldest active timestamp expires (`oldest + windowMs - now`).
 
-  Run `vitest run tests/public.test.ts` to verify your fix without changing the public API.
-publicTestCmd: vitest run tests/public.test.ts
-hiddenTestCmd: vitest run tests/hidden.test.ts
+  Run `vitest run` to verify your fix without changing the public API.
+testCmd: vitest run tests/rate-limiter.test.ts tests/grading.test.ts

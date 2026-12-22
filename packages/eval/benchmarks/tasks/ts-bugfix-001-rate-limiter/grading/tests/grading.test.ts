@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { SlidingWindowRateLimiter } from '../src/rate-limiter.js';
 
-describe('SlidingWindowRateLimiter (hidden)', () => {
+describe('SlidingWindowRateLimiter grading', () => {
   it('allows a request arriving at exact boundary t0 + windowMs', () => {
     const limiter = new SlidingWindowRateLimiter(1, 1000);
     expect(limiter.check('k', 500)).toEqual({ allowed: true, remaining: 0, retryAfterMs: 0 });

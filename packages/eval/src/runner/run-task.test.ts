@@ -15,12 +15,11 @@ function makeTask(): BenchmarkTask {
       timeoutSec: 60,
       maxTurns: 8,
       prompt: 'Fix src/index.ts',
-      publicTestCmd: 'vitest run tests/public.test.ts',
-      hiddenTestCmd: 'vitest run tests/hidden.test.ts',
+      testCmd: 'vitest run tests/grading.test.ts',
     },
     taskDir: '/tmp/ts-001',
     repoFiles: { 'src/index.ts': 'export const a = 1;' },
-    hiddenTestFiles: { 'tests/hidden.test.ts': 'test("h", () => {});' },
+    gradingFiles: { 'tests/grading.test.ts': 'test("g", () => {});' },
     solutionPatch: '--- a/src/index.ts\n+++ b/src/index.ts\n',
   };
 }
@@ -30,13 +29,10 @@ function makeExec(exitCode: number, stderr = ''): ExecResult {
 }
 
 describe('runBenchmarkTask', () => {
-  it('hides hidden-tests during agent run, injects them for grading, propagates traceContext, and destroys sandbox', async () => {
+  it('mounts only repoFiles during agent run, injects grading/ afterward, propagates traceContext, and destroys sandbox', async () => {
     const start = vi.fn().mockResolvedValue('ctr-1');
     const writeFile = vi.fn().mockResolvedValue(undefined);
-    const exec = vi
-      .fn()
-      .mockResolvedValueOnce(makeExec(0))
-      .mockResolvedValueOnce(makeExec(0));
+    const exec = vi.fn().mockResolvedValueOnce(makeExec(0));
     const destroy = vi.fn().mockResolvedValue(undefined);
     const sandbox: EvalSandbox = {
       commandTimeoutMs: 30_000,
@@ -48,7 +44,6 @@ describe('runBenchmarkTask', () => {
     };
 
     const agentRunner: AgentRunner = vi.fn(async (ctx) => {
-      // Hidden tests must NOT have been written yet while agent runs.
       expect(writeFile).not.toHaveBeenCalled();
       expect(ctx.traceContext).toEqual({
         traceName: 'eval:ts-001',
@@ -72,29 +67,24 @@ describe('runBenchmarkTask', () => {
     });
 
     expect(start).toHaveBeenCalledWith({ 'src/index.ts': 'export const a = 1;' });
-    expect(writeFile).toHaveBeenCalledWith('tests/hidden.test.ts', 'test("h", () => {});');
+    expect(writeFile).toHaveBeenCalledWith('tests/grading.test.ts', 'test("g", () => {});');
     expect(res).toMatchObject({
       taskId: 'ts-001',
       outcome: 'completed',
-      publicPass: true,
-      hiddenPass: true,
-      pass: true,
+      resolved: true,
       traceId: 'trace-abc',
     });
     expect(destroy).toHaveBeenCalledTimes(1);
   });
 
-  it('marks pass=false with gradingSummary when hidden tests fail, and destroys sandbox on runner throw', async () => {
+  it('marks resolved=false with gradingSummary when grading fails, and destroys sandbox on runner throw', async () => {
     const destroy = vi.fn().mockResolvedValue(undefined);
     const sandbox: EvalSandbox = {
       commandTimeoutMs: 30_000,
       start: vi.fn().mockResolvedValue('ctr-2'),
       readFileOrNull: vi.fn().mockResolvedValue(null),
       writeFile: vi.fn().mockResolvedValue(undefined),
-      exec: vi
-        .fn()
-        .mockResolvedValueOnce(makeExec(0))
-        .mockResolvedValueOnce(makeExec(1, 'AssertionError: expected 1')),
+      exec: vi.fn().mockResolvedValueOnce(makeExec(1, 'AssertionError: expected 1')),
       destroy,
     };
 
@@ -103,9 +93,7 @@ describe('runBenchmarkTask', () => {
       createSandbox: () => sandbox,
       agentRunner: vi.fn().mockResolvedValue({ outcome: 'completed', assistantText: 'ok' }),
     });
-    expect(failRes.publicPass).toBe(true);
-    expect(failRes.hiddenPass).toBe(false);
-    expect(failRes.pass).toBe(false);
+    expect(failRes.resolved).toBe(false);
     expect(failRes.gradingSummary).toContain('AssertionError');
     expect(destroy).toHaveBeenCalledTimes(1);
 
@@ -115,7 +103,7 @@ describe('runBenchmarkTask', () => {
       agentRunner: vi.fn().mockRejectedValue(new Error('LLM 500')),
     });
     expect(errRes.outcome).toBe('error');
-    expect(errRes.pass).toBe(false);
+    expect(errRes.resolved).toBe(false);
     expect(errRes.errorMessage).toBe('LLM 500');
     expect(destroy).toHaveBeenCalledTimes(2);
   });

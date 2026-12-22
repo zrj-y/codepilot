@@ -41,7 +41,7 @@ const HELP_TEXT = [
   'Commands:',
   '  validate   Validate benchmark tasks (offline FAIL -> solution.patch PASS)',
   '             Options: --dir <tasksDir>  --task <taskId> (repeatable)',
-  '  run        Run tasks in offline sandboxes, grade hidden tests, and record in Langfuse',
+  '  run        Run tasks in offline sandboxes, grade them, and record in Langfuse',
   '             Options: --run-name <name> [--dataset codepilot-bench] [--dir <tasksDir>]',
   '                      [--task <taskId>] [--model <id>] [--concurrency <n>]',
   '                      [--prompt-name <name> (--prompt-version <n> | --prompt-label <l>)]',
@@ -161,21 +161,19 @@ async function runEvalCommand(
       },
     });
 
-    let passed = 0;
+    let resolved = 0;
     for (const r of suite.results) {
-      if (r.pass) passed += 1;
-      const status = r.pass ? 'PASS' : 'FAIL';
+      if (r.resolved) resolved += 1;
+      const status = r.resolved ? 'PASS' : 'FAIL';
       const parts = [
         r.errorMessage ? `error=${r.errorMessage}` : '',
-        !r.pass && r.gradingSummary ? r.gradingSummary : '',
+        !r.resolved && r.gradingSummary ? r.gradingSummary : '',
       ].filter(Boolean);
       const detail = parts.length > 0 ? ` | ${parts.join(' | ')}` : '';
-      io.stdout(
-        `[${status}] ${r.taskId} (outcome=${r.outcome}, public=${r.publicPass ? 1 : 0}, hidden=${r.hiddenPass ? 1 : 0}, ${r.durationMs}ms)${detail}`
-      );
+      io.stdout(`[${status}] ${r.taskId} (outcome=${r.outcome}, ${r.durationMs}ms)${detail}`);
     }
 
-    io.stdout(`Run "${runName}": ${passed}/${suite.results.length} passed.`);
+    io.stdout(`Run "${runName}": ${resolved}/${suite.results.length} resolved.`);
     if (suite.experimentUrl) {
       io.stdout(`Langfuse Experiment: ${suite.experimentUrl}`);
     }
