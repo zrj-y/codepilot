@@ -306,4 +306,25 @@ describe('createSandboxExtension bash & circuit breaker', () => {
     expect(circuitBreaker.isTripped).toBe(false);
     expect(circuitBreaker.consecutiveFailures).toBe(0);
   });
+
+  it('pins systemPromptOptions.cwd to /workspace on before_agent_start', async () => {
+    const { sandbox } = createInMemorySandbox({});
+    const { extension } = createSandboxExtension({ sandbox });
+
+    let beforeStartHandler: ((event: { systemPromptOptions: { cwd: string } }) => void) | undefined;
+    const mockPi = {
+      registerTool: vi.fn(),
+      on: vi.fn((eventName: string, handler: any) => {
+        if (eventName === 'before_agent_start') beforeStartHandler = handler;
+        return () => {};
+      }),
+    } as unknown as ExtensionAPI;
+
+    extension(mockPi);
+    expect(beforeStartHandler).toBeDefined();
+
+    const event = { systemPromptOptions: { cwd: 'D:\\workspace' } };
+    beforeStartHandler!(event);
+    expect(event.systemPromptOptions.cwd).toBe('/workspace');
+  });
 });

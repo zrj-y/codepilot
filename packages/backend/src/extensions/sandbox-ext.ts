@@ -340,6 +340,10 @@ export function createSandboxExtension(options: SandboxExtensionOptions) {
     pi.registerTool(write);
     pi.registerTool(edit);
 
+    pi.on('before_agent_start', (event) => {
+      event.systemPromptOptions.cwd = WORKSPACE_ROOT;
+    });
+
     pi.on('tool_call', async (event: ToolCallEvent) => {
       if (
         circuitBreaker.isTripped &&
