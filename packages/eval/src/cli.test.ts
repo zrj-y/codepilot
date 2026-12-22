@@ -80,4 +80,52 @@ describe('@codepilot/eval CLI', () => {
     expect(buf.out.join('\n')).toContain('[PASS] py-001');
     expect(buf.out.join('\n')).toContain('Validated 1/1 benchmark tasks.');
   });
+
+  it('runs eval:run subcommand, requires --run-name, and prints summary + Langfuse URL', async () => {
+    const missingName = createBufferIo();
+    expect(await runCli(['run'], { io: missingName.io })).toBe(1);
+    expect(missingName.err.join('\n')).toContain('--run-name');
+
+    const root = mkdtempSync(path.join(os.tmpdir(), 'codepilot-eval-run-cli-'));
+    tempDirs.push(root);
+    const taskDir = path.join(root, 'py-001');
+    mkdirSync(path.join(taskDir, 'repo'), { recursive: true });
+    mkdirSync(path.join(taskDir, 'hidden-tests'), { recursive: true });
+    writeFileSync(path.join(taskDir, 'repo/app.py'), 'def inc(x): return x\n');
+    writeFileSync(path.join(taskDir, 'hidden-tests/test_app.py'), 'from app import inc\n');
+    writeFileSync(
+      path.join(taskDir, 'task.yaml'),
+      'id: py-001\ntitle: Fix inc\nlanguage: python\ncategory: bugfix\ndifficulty: easy\nprompt: Fix inc\npublicTestCmd: pytest\nhiddenTestCmd: pytest\n'
+    );
+    writeFileSync(path.join(taskDir, 'solution.patch'), '--- a/app.py\n+++ b/app.py\n');
+
+    const buf = createBufferIo();
+    const runSuite = vi.fn().mockResolvedValue({
+      results: [
+        {
+          taskId: 'py-001',
+          difficulty: 'easy',
+          outcome: 'completed',
+          publicPass: true,
+          hiddenPass: true,
+          pass: true,
+          durationMs: 120,
+        },
+      ],
+      experimentUrl: 'https://us.cloud.langfuse.com/project/p/experiments/e1',
+    });
+
+    const code = await runCli(['run', '--run-name', 'baseline', '--dir', root], {
+      io: buf.io,
+      runSuite,
+    });
+
+    expect(code).toBe(0);
+    expect(runSuite).toHaveBeenCalledWith(
+      expect.objectContaining({ datasetName: 'codepilot-bench', runName: 'baseline' })
+    );
+    expect(buf.out.join('\n')).toContain('[PASS] py-001');
+    expect(buf.out.join('\n')).toContain('Run "baseline": 1/1 passed.');
+    expect(buf.out.join('\n')).toContain('Langfuse Experiment:');
+  });
 });

@@ -1,7 +1,7 @@
 import { LangfuseClient } from '@langfuse/client';
 import { LangfuseSpanProcessor } from '@langfuse/otel';
 import { setLangfuseTracerProvider } from '@langfuse/tracing';
-import { context } from '@opentelemetry/api';
+import { context, trace } from '@opentelemetry/api';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import { BasicTracerProvider, type SpanExporter } from '@opentelemetry/sdk-trace-base';
 
@@ -81,6 +81,7 @@ export function initLangfuseTracing(config: LangfuseConfig = {}): LangfuseTracin
   });
 
   const provider = new BasicTracerProvider({ spanProcessors: [processor] });
+  trace.setGlobalTracerProvider(provider);
   setLangfuseTracerProvider(provider);
 
   return {

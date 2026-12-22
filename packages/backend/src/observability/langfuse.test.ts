@@ -7,6 +7,7 @@ import {
   setLangfuseTracerProvider,
   startActiveObservation,
 } from '@langfuse/tracing';
+import { trace } from '@opentelemetry/api';
 import { InMemorySpanExporter } from '@opentelemetry/sdk-trace-base';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ContextManager } from '../context-manager.js';
@@ -53,6 +54,7 @@ afterEach(async () => {
   while (openHandles.length > 0) {
     await openHandles.pop()?.shutdown();
   }
+  trace.disable();
   setLangfuseTracerProvider(null);
   while (openPgliteInstances.length > 0) {
     await openPgliteInstances.pop()?.close().catch(() => {});
@@ -104,6 +106,9 @@ describe('Langfuse v4 tracing + createPiTraceExtension', () => {
     const exporter = new InMemorySpanExporter();
     const handle = initLangfuseTracing({ spanExporter: exporter, release: 'v1.0.0' })!;
     openHandles.push(handle);
+    expect(
+      (trace.getTracerProvider() as { getDelegate?: () => unknown }).getDelegate?.()
+    ).toBe(handle.provider);
 
     await propagateAttributes({ sessionId: 'sess_trace_1', tags: ['codepilot'] }, () =>
       startActiveObservation(
@@ -333,6 +338,7 @@ describe('Langfuse v4 tracing + createPiTraceExtension', () => {
     expect(genSpan?.attributes[LangfuseOtelSpanAttributes.OBSERVATION_PROMPT_VERSION]).toBe(2);
 
     // When tracing is disabled, traceId is omitted.
+    trace.disable();
     setLangfuseTracerProvider(null);
     const untraced = await runner({
       sessionId: 'sess_e2e_lf',
