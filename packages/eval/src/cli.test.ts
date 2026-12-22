@@ -1,5 +1,16 @@
-import { describe, expect, it } from 'vitest';
-import { EVAL_COMMANDS, runCli } from './cli.js';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { runCli } from './cli.js';
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
 
 function createBufferIo() {
   const out: string[] = [];
@@ -17,26 +28,56 @@ function createBufferIo() {
 describe('@codepilot/eval CLI', () => {
   it('prints usage help on empty args or --help', async () => {
     const empty = createBufferIo();
-    expect(await runCli([], empty.io)).toBe(0);
+    expect(await runCli([], { io: empty.io })).toBe(0);
     expect(empty.out.join('\n')).toContain('Usage: codepilot-eval');
 
     const help = createBufferIo();
-    expect(await runCli(['--help'], help.io)).toBe(0);
+    expect(await runCli(['--help'], { io: help.io })).toBe(0);
     expect(help.out.join('\n')).toContain('validate');
     expect(help.out.join('\n')).toContain('gate');
   });
 
   it('rejects unknown commands with exit code 1', async () => {
     const buf = createBufferIo();
-    expect(await runCli(['nonexistent'], buf.io)).toBe(1);
+    expect(await runCli(['nonexistent'], { io: buf.io })).toBe(1);
     expect(buf.err.join('\n')).toContain('Unknown command "nonexistent"');
   });
 
-  it('recognizes all declared subcommands', async () => {
-    for (const cmd of EVAL_COMMANDS) {
-      const buf = createBufferIo();
-      expect(await runCli([cmd], buf.io)).toBe(1);
-      expect(buf.err.join('\n')).toContain(`Command "${cmd}" is not implemented yet.`);
-    }
+  it('runs validate subcommand against a tasks directory and returns 0 when all pass', async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'codepilot-eval-cli-'));
+    tempDirs.push(root);
+    const taskDir = path.join(root, 'py-001');
+    mkdirSync(path.join(taskDir, 'repo'), { recursive: true });
+    mkdirSync(path.join(taskDir, 'hidden-tests'), { recursive: true });
+    writeFileSync(path.join(taskDir, 'repo/app.py'), 'def inc(x): return x\n');
+    writeFileSync(path.join(taskDir, 'hidden-tests/test_app.py'), 'from app import inc\n');
+    writeFileSync(
+      path.join(taskDir, 'task.yaml'),
+      'id: py-001\ntitle: Fix inc\nlanguage: python\ncategory: bugfix\ndifficulty: easy\nprompt: Fix inc\npublicTestCmd: pytest\nhiddenTestCmd: pytest\n'
+    );
+    writeFileSync(path.join(taskDir, 'solution.patch'), '--- a/app.py\n+++ b/app.py\n');
+
+    const buf = createBufferIo();
+    const exec = vi
+      .fn()
+      .mockResolvedValueOnce({ exitCode: 1, stdout: '', stderr: 'failed', timedOut: false, durationMs: 5 })
+      .mockResolvedValueOnce({ exitCode: 0, stdout: '', stderr: '', timedOut: false, durationMs: 5 })
+      .mockResolvedValueOnce({ exitCode: 0, stdout: '1 passed', stderr: '', timedOut: false, durationMs: 5 });
+
+    const code = await runCli(['validate', '--dir', root, '--task', 'py-001'], {
+      io: buf.io,
+      validateOptions: {
+        createSandbox: () => ({
+          start: vi.fn().mockResolvedValue('ctr-cli'),
+          writeFile: vi.fn().mockResolvedValue(undefined),
+          exec,
+          destroy: vi.fn().mockResolvedValue(undefined),
+        }),
+      },
+    });
+
+    expect(code).toBe(0);
+    expect(buf.out.join('\n')).toContain('[PASS] py-001');
+    expect(buf.out.join('\n')).toContain('Validated 1/1 benchmark tasks.');
   });
 });

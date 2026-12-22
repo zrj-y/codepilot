@@ -3,6 +3,28 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "exports": {
+    "./sandbox": {
+      "types": "./src/sandbox/docker-sandbox.ts",
+      "default": "./dist/sandbox/docker-sandbox.js"
+    },
+    "./runner": {
+      "types": "./src/pi-agent-runner.ts",
+      "default": "./dist/pi-agent-runner.js"
+    },
+    "./context": {
+      "types": "./src/context-manager.ts",
+      "default": "./dist/context-manager.js"
+    },
+    "./observability": {
+      "types": "./src/observability/langfuse.ts",
+      "default": "./dist/observability/langfuse.js"
+    },
+    "./observability/prompt": {
+      "types": "./src/observability/langfuse-prompt.ts",
+      "default": "./dist/observability/langfuse-prompt.js"
+    }
+  },
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "build": "tsc -p tsconfig.json",
