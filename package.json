@@ -13,6 +13,10 @@
     "test": "pnpm -r test",
     "test:e2e": "pnpm --filter @codepilot/backend test:e2e",
     "typecheck": "pnpm -r typecheck",
-    "sandbox:build": "docker build -f deploy/Dockerfile.sandbox -t codepilot-sandbox:latest ."
+    "sandbox:build": "docker build -f deploy/Dockerfile.sandbox -t codepilot-sandbox:latest .",
+    "eval:validate": "pnpm --filter @codepilot/eval exec tsx src/cli.ts validate",
+    "eval:run": "pnpm --filter @codepilot/eval exec tsx src/cli.ts run",
+    "eval:attribute": "pnpm --filter @codepilot/eval exec tsx src/cli.ts attribute",
+    "eval:gate": "pnpm --filter @codepilot/eval exec tsx src/cli.ts gate"
   }
 }
