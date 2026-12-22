@@ -289,6 +289,17 @@ describe('Langfuse v4 tracing + createPiTraceExtension', () => {
       sandbox,
       signal: new AbortController().signal,
       onEvent: async () => {},
+      traceContext: {
+        traceName: 'eval:ts-bugfix-001',
+        tags: ['eval', 'codepilot'],
+        metadata: {
+          experimentRunId: 'run-42',
+          taskId: 'ts-bugfix-001',
+          contextStrategy: 'baseline',
+          toolProfile: 'minimal',
+        },
+        prompt: { name: 'codepilot-system', version: 2, isFallback: false },
+      },
     });
 
     await handle.flush();
@@ -302,7 +313,24 @@ describe('Langfuse v4 tracing + createPiTraceExtension', () => {
     const genSpan = spans.find((s) => s.name === 'llm-generation-turn-0');
     expect(result.traceId).toBe(agentSpan?.spanContext().traceId);
     expect(agentSpan?.attributes[LangfuseOtelSpanAttributes.TRACE_SESSION_ID]).toBe('sess_e2e_lf');
-    expect(genSpan?.attributes[LangfuseOtelSpanAttributes.OBSERVATION_INPUT]).toContain('Check status');
+    expect(agentSpan?.attributes[LangfuseOtelSpanAttributes.TRACE_NAME]).toBe('eval:ts-bugfix-001');
+    expect(agentSpan?.attributes[LangfuseOtelSpanAttributes.TRACE_TAGS]).toEqual([
+      'codepilot',
+      'eval',
+    ]);
+    expect(
+      agentSpan?.attributes[`${LangfuseOtelSpanAttributes.TRACE_METADATA}.experimentRunId`]
+    ).toBe('"run-42"');
+    expect(
+      agentSpan?.attributes[`${LangfuseOtelSpanAttributes.TRACE_METADATA}.contextStrategy`]
+    ).toBe('"baseline"');
+    expect(genSpan?.attributes[LangfuseOtelSpanAttributes.OBSERVATION_INPUT]).toContain(
+      'Check status'
+    );
+    expect(genSpan?.attributes[LangfuseOtelSpanAttributes.OBSERVATION_PROMPT_NAME]).toBe(
+      'codepilot-system'
+    );
+    expect(genSpan?.attributes[LangfuseOtelSpanAttributes.OBSERVATION_PROMPT_VERSION]).toBe(2);
 
     // When tracing is disabled, traceId is omitted.
     setLangfuseTracerProvider(null);

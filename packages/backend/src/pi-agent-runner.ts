@@ -39,7 +39,11 @@ import {
   type SecurityRule,
 } from './extensions/security-ext.js';
 import { WORKSPACE_ROOT } from './sandbox/docker-sandbox.js';
-import { propagateAttributes, startActiveObservation } from '@langfuse/tracing';
+import {
+  propagateAttributes,
+  startActiveObservation,
+  type PropagatedPromptInput,
+} from '@langfuse/tracing';
 import {
   createPiTraceExtension,
   type PiTraceHandle,
@@ -100,6 +104,15 @@ export interface ToolCallLifecycleHooks {
   }) => Promise<void>;
 }
 
+export interface AgentTraceContext {
+  traceName?: string;
+  tags?: string[];
+  /** Flat scalar key-value pairs propagated to all spans (each encoded value <= 200 chars in Langfuse). */
+  metadata?: Record<string, string | number | boolean>;
+  /** Langfuse prompt reference linked to all LLM generations in this run. */
+  prompt?: PropagatedPromptInput;
+}
+
 export interface AgentRunContext {
   sessionId: string;
   prompt: string;
@@ -109,6 +122,7 @@ export interface AgentRunContext {
   defaultRepo?: ParsedGithubRepo;
   signal: AbortSignal;
   onEvent: (type: SseEventType, payload: Record<string, unknown>) => Promise<void>;
+  traceContext?: AgentTraceContext;
   /**
    * Optional fenced persistence hook for intermediate checkpoints (eager prompt sync,
    * intermediate `turn_end`, `session_compact`). When provided, replaces direct repo writes
@@ -1023,8 +1037,17 @@ export function createPiAgentRunner(config: PiAgentRunnerConfig = {}): AgentRunn
     };
     };
 
+    const tc = ctx.traceContext;
+    const tags = tc?.tags?.length ? Array.from(new Set(['codepilot', ...tc.tags])) : ['codepilot'];
+
     return propagateAttributes(
-      { sessionId: ctx.sessionId, tags: ['codepilot'] },
+      {
+        sessionId: ctx.sessionId,
+        tags,
+        ...(tc?.traceName ? { traceName: tc.traceName } : {}),
+        ...(tc?.metadata ? { metadata: tc.metadata } : {}),
+        ...(tc?.prompt ? { prompt: tc.prompt } : {}),
+      },
       () =>
         startActiveObservation(
           'codepilot.agent_run',
