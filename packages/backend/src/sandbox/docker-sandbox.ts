@@ -554,10 +554,10 @@ export class HardenedDockerSandbox {
    */
   public buildContainerConfig(): Docker.ContainerCreateOptions {
     const hostConfig: Docker.HostConfig = {
-      Memory: 512 * 1024 * 1024, // 512 MiB
-      MemorySwap: 512 * 1024 * 1024, // Disable swap
+      Memory: 1024 * 1024 * 1024, // 1 GiB
+      MemorySwap: 1024 * 1024 * 1024, // Disable swap
       NanoCpus: 1_000_000_000, // 1 vCPU
-      PidsLimit: 64, // Prevent fork bombs
+      PidsLimit: 256, // Allow multi-worker test pools (e.g. Vitest/Node threads) while blocking fork bombs
       NetworkMode: 'none', // Zero egress / no SSRF
       CapDrop: ['ALL'],
       SecurityOpt: ['no-new-privileges:true'],

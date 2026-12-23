@@ -122,10 +122,10 @@ describe('HardenedDockerSandbox', () => {
     expect(cfg.Image).toBe('codepilot-sandbox:latest');
     expect(cfg.WorkingDir).toBe('/workspace');
     expect(cfg.HostConfig).toMatchObject({
-      Memory: 512 * 1024 * 1024,
-      MemorySwap: 512 * 1024 * 1024,
+      Memory: 1024 * 1024 * 1024,
+      MemorySwap: 1024 * 1024 * 1024,
       NanoCpus: 1_000_000_000,
-      PidsLimit: 64,
+      PidsLimit: 256,
       NetworkMode: 'none',
       CapDrop: ['ALL'],
       SecurityOpt: ['no-new-privileges:true'],
