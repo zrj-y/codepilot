@@ -1,0 +1,15 @@
+id: ts-debug-002-ledger-service
+title: Fix authorization hold expiry, idempotency conflict, and fee reversal bugs in multi-module ledger service
+language: typescript
+category: debug
+difficulty: hard
+timeoutSec: 180
+maxTurns: 18
+prompt: |
+  There are three production bugs reported in this multi-module double-entry ledger service:
+  1. Available balance calculation is permanently deducting released, captured, and expired authorization holds (a hold is only active while `status === 'active'` and `expiresAtMs > nowMs`).
+  2. Reusing an `idempotencyKey` on a transfer with a different request payload silently returns the old transfer instead of throwing `IdempotencyConflictError` (identical retries must still replay the original transfer safely).
+  3. Reversing a transfer that charged a platform fee fails to refund the fee leg back from the fee account to the sender (breaking fee reconciliation), and calling reversal a second time on an already-reversed transfer succeeds instead of throwing `ValidationError`.
+
+  Locate the relevant modules in the repository, fix all three bugs without breaking existing exports or tests, and verify your changes.
+testCmd: vitest run tests/accounts.test.ts tests/basic-transfer.test.ts tests/fx.test.ts tests/grading.test.ts

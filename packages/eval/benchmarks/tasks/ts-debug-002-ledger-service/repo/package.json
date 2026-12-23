@@ -1,0 +1,5 @@
+{
+  "name": "ledger-service-bench",
+  "private": true,
+  "type": "module"
+}

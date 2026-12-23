@@ -1,0 +1,75 @@
+diff --git a/src/services/balance-service.ts b/src/services/balance-service.ts
+index f49a433..bb6fd33 100644
+--- a/src/services/balance-service.ts
++++ b/src/services/balance-service.ts
+@@ -23,10 +23,12 @@ export class BalanceService {
+     return balance;
+   }
+ 
+-  public getActiveHoldCents(accountId: string, _nowMs?: number): number {
++  public getActiveHoldCents(accountId: string, nowMs = this.clock.now()): number {
+     let held = 0;
+     for (const hold of this.holds.listByAccount(accountId)) {
+-      held += hold.amountCents;
++      if (hold.status === 'active' && hold.expiresAtMs > nowMs) {
++        held += hold.amountCents;
++      }
+     }
+     return held;
+   }
+diff --git a/src/services/reversal-service.ts b/src/services/reversal-service.ts
+index 1b7c108..622b8e7 100644
+--- a/src/services/reversal-service.ts
++++ b/src/services/reversal-service.ts
+@@ -20,8 +20,12 @@ export class ReversalService {
+     if (!original) {
+       throw new ValidationError(`Transfer not found: ${transferId}`);
+     }
++    if (original.reversed) {
++      throw new ValidationError(`Transfer already reversed: ${transferId}`);
++    }
+ 
+     const reversalId = this.ids.next('rev');
++    const totalRefund = original.amountCents + (original.feeAccountId ? original.feeCents : 0);
+     const postings: Posting[] = [
+       {
+         accountId: original.toAccountId,
+@@ -32,10 +36,18 @@ export class ReversalService {
+       {
+         accountId: original.fromAccountId,
+         direction: 'credit',
+-        amountCents: original.amountCents,
++        amountCents: totalRefund,
+         currency: original.currency,
+       },
+     ];
++    if (original.feeAccountId && original.feeCents > 0) {
++      postings.push({
++        accountId: original.feeAccountId,
++        direction: 'debit',
++        amountCents: original.feeCents,
++        currency: original.currency,
++      });
++    }
+ 
+     const entry: JournalEntry = {
+       id: this.ids.next('jrn'),
+diff --git a/src/services/transfer-service.ts b/src/services/transfer-service.ts
+index 5113a22..7dd67dd 100644
+--- a/src/services/transfer-service.ts
++++ b/src/services/transfer-service.ts
+@@ -1,3 +1,4 @@
++import { IdempotencyConflictError } from '../errors/idempotency-conflict.js';
+ import { InsufficientFundsError } from '../errors/insufficient-funds.js';
+ import type { AccountStore } from '../stores/account-store.js';
+ import type { AuditStore } from '../stores/audit-store.js';
+@@ -63,6 +64,9 @@ export class TransferService {
+     if (req.idempotencyKey) {
+       const existing = this.idempotency.get(req.idempotencyKey);
+       if (existing) {
++        if (existing.fingerprint !== fingerprint) {
++          throw new IdempotencyConflictError(req.idempotencyKey);
++        }
+         return { ...existing.response };
+       }
+     }
